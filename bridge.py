@@ -1,10 +1,10 @@
 #!/usr/bin/python3
-import base64,os,re,sys,json,socket,struct,threading,time,uuid
+import base64,math,os,re,sys,json,socket,struct,threading,time,uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 BASE=Path(__file__).resolve().parent
 SOCKET=str(BASE/'run'/'browser.sock')
-VERSION='3.0.0'
+VERSION='3.0.3'
 CLIENT_ID=uuid.uuid4().hex[:12]
 
 SENSITIVE_UPLOAD_EXACT_PREFIXES=('/etc/shadow','/etc/passwd','/etc/gshadow','/proc/','/sys/')
@@ -21,7 +21,7 @@ CORE_TOOLS={
  'set_checked','press_key','scroll','scroll_to_text','screenshot','batch','handle_dialog'
 }
 QA_TOOLS=CORE_TOOLS|{
- 'audit_layout','audit_responsive','accessibility_audit','performance_metrics',
+ 'audit_layout','audit_responsive','responsive_workspace','accessibility_audit','performance_metrics',
  'visual_diff','diagnostics_start','diagnostics_get','diagnostics_stop','wait_network',
  'network_har_export','route_mock','route_clear','emulate','frames_list','get_styles',
  'highlight_element','wait_for','wait_change','wait_until_js','recorder_control'
@@ -127,10 +127,20 @@ def native():
  threading.Thread(target=receive,daemon=True).start()
  def client(conn):
   key=None
+  presence_cid=None
   try:
-   raw=conn.makefile('rb').readline(8*1024*1024)
+   f=conn.makefile('rb')
+   raw=f.readline(8*1024*1024)
    if not raw:return
    m=json.loads(raw)
+   if m.get('_presence') is True:
+    presence_cid=str(m.get('clientId') or '')
+    try:conn.sendall(b'{"ok":true}\n')
+    except OSError:return
+    try:
+     while f.read(1024):pass
+    except OSError:pass
+    return
    key=uuid.uuid4().hex
    timeout_sec=float(m.pop('timeoutSec',45))
    m['id']=key
@@ -142,9 +152,17 @@ def native():
    if not event.wait(timeout_sec):raise TimeoutError('Chrome did not respond')
    conn.sendall(json.dumps(answers[0]).encode()+b'\n')
   except Exception as e:
-   try:conn.sendall(json.dumps({'error':str(e)}).encode()+b'\n')
-   except OSError:pass
+   if presence_cid is None:
+    try:conn.sendall(json.dumps({'error':str(e)}).encode()+b'\n')
+    except OSError:pass
   finally:
+   if presence_cid:
+    try:
+     disc=json.dumps({'id':uuid.uuid4().hex,'name':'_client_disconnect','arguments':{},'clientId':presence_cid}).encode()
+     with lock:
+      sys.stdout.buffer.write(struct.pack('<I',len(disc))+disc)
+      sys.stdout.buffer.flush()
+    except OSError:pass
    if key:
     pending.pop(key,None)
     chunk_buffers.pop(key,None)
@@ -156,7 +174,7 @@ def native():
  finally:
   cleanup_socket()
 
-def P(typ,desc,**kw):return {'type':typ,'description':desc,**kw}
+def P(typ,desc,**kw):return ({'description':desc,**kw} if typ in (None,'anyOf') else {'type':typ,'description':desc,**kw})
 def schema(props,required):
  resolved={}
  for k,v in props.items():
@@ -200,13 +218,13 @@ AFTER_SNAP=P('string','Attach a fresh page_snapshot ("diff", "interactive", or "
 ON_DIALOG=P('string','Proactively handle JS alert/confirm/prompt opened by this action',enum=['accept','dismiss'])
 DIALOG_PROMPT=P('string','Prompt input text when onDialog="accept"')
 
-BATCH_COND=schema({
+BATCH_COND={**schema({
  'selector':P('string','CSS selector to test'),
  'textIncludes':P('string','Required visible page text substring'),
  'urlIncludes':P('string','Required substring in current tab URL'),
  'visible':P('boolean','Require matched selector to be visible'),
  'notExists':P('boolean','Invert selector check (match when 0 elements match)'),
-},[])
+},[]),'description':'Optional DOM/URL guard condition for running this step'}
 
 def _step_item_schema(allow_parallel=True):
  props={
@@ -216,14 +234,14 @@ def _step_item_schema(allow_parallel=True):
   'retryDelayMs':P('integer','Delay in ms between retries (50-5000, default 250)',minimum=50,maximum=5000),
   'optional':P('boolean','Ignore step failure and continue batch (default false)'),
   'when':BATCH_COND,
-  'repeatUntil':schema({
+  'repeatUntil':{**schema({
    'selector':P('string','CSS selector whose presence/absence stops repetition'),
    'textIncludes':P('string','Page text substring whose presence stops repetition'),
    'urlIncludes':P('string','Tab URL substring whose presence stops repetition'),
    'visible':P('boolean','Require selector to be visible'),
    'notExists':P('boolean','Stop when selector disappears'),
    'maxIterations':P('integer','Maximum repeat iterations (1-15, default 10)',minimum=1,maximum=15),
-  },[]),
+  },[]),'description':'Repeat this step until condition matches or maxIterations is reached'},
  }
  if allow_parallel:
   props['parallel']=P('array','Run nested sub-actions concurrently via Promise.all',minItems=1,maxItems=10,items=_step_item_schema(False))
@@ -327,12 +345,12 @@ TOOLS += [
  ('windows_list','List open Chrome windows with IDs, bounds, state, and optional tab lists',{'populate':P('boolean','Include tabs array inside each window object (default false)')},[]),
  ('get_styles','Read computed CSS styles for a target element',{'tabId':TAB_ID,**TARGET,'properties':P('array','Optional list of CSS property names to read (defaults to common layout/typography styles)',items={'type':'string'})},[]),
  ('highlight_element','Visually highlight matched element(s) on the page with a colored box and label, or clear=true to remove',{'tabId':TAB_ID,**TARGET,'color':P('string','CSS border/accent color (default "#ef4444")'),'label':P('string','Optional badge label text'),'durationMs':P('integer','Auto-hide duration in ms (500-15000, default 3000)',minimum=500,maximum=15000),'clear':P('boolean','Remove any active highlight overlay')},[]),
- ('audit_responsive','Run layout audit across multiple viewport widths (default [375, 768, 1280, 1440]) in one call and restore overrides',{'tabId':TAB_ID,'widths':P('array','Viewport widths in px to audit (1-10 widths)',items={'type':'integer','minimum':280,'maximum':3840},minItems=1,maxItems=10),'height':P('integer','Viewport height in px during audit (400-2160, default 844)',minimum=400,maximum=2160),'maxIssues':P('integer','Maximum issues per category per width (1-100, default 25)',minimum=1,maximum=100)},[]),
+ ('audit_responsive','Run layout audit across multiple viewport widths (default [375, 768, 1280, 1440]) in one call and restore overrides; for simultaneous multi-viewport visual grid or tiled windows with auto CSS breakpoint selection, use responsive_workspace',{'tabId':TAB_ID,'widths':P('array','Viewport widths in px to audit (1-10 widths)',items={'type':'integer','minimum':280,'maximum':3840},minItems=1,maxItems=10),'height':P('integer','Viewport height in px during audit (400-2160, default 844)',minimum=400,maximum=2160),'maxIssues':P('integer','Maximum issues per category per width (1-100, default 25)',minimum=1,maximum=100)},[]),
  ('performance_metrics','Collect page navigation timing, Web Vitals (FP/FCP/LCP/CLS), slowest resources, DOM node count, and CDP heap/task metrics',{'tabId':TAB_ID},[]),
  ('safety_config','Inspect current Max Browser safety settings (paused state, readOnly mode, blocked/allowed domains)',{},[]),
  ('recorder_control','Start, stop, inspect, or clear user action recording into a ready-to-run batch JSON',{'action':P('string','Recorder action',enum=['start','stop','status','clear']),'tabId':TAB_ID},['action']),
  # --- v3.0.0 new tools ---
- ('browser_config','Read or update Max Browser runtime performance and token settings (speedMode, compactResponses, defaultScreenshotPreset, idleDebuggerLeaseMs)',{'speedMode':P('string','Cursor animation & indicator speed mode',enum=['visual','fast','instant']),'compactResponses':P('boolean','Default compact response mode across action tools'),'defaultScreenshotPreset':P('string','Default preset for screenshot calls without explicit format/preset',enum=['fast','normal','hd']),'idleDebuggerLeaseMs':P('integer','Keep CDP debugger attached cleanly for this many ms across standalone commands (0-30000)',minimum=0,maximum=30000)},[]),
+ ('browser_config','Read or update Max Browser runtime performance and token settings (speedMode, compactResponses, defaultScreenshotPreset, idleDebuggerLeaseMs, indicatorIdleMs)',{'speedMode':P('string','Cursor animation & indicator speed mode',enum=['visual','fast','instant']),'compactResponses':P('boolean','Default compact response mode across action tools'),'defaultScreenshotPreset':P('string','Default preset for screenshot calls without explicit format/preset',enum=['fast','normal','hd']),'idleDebuggerLeaseMs':P('integer','Keep CDP debugger attached cleanly for this many ms across standalone commands (0-30000)',minimum=0,maximum=30000),'indicatorIdleMs':P('integer','Auto-hide control border and cursor after this many ms of client inactivity (0 disables, default 60000, max 600000)',minimum=0,maximum=600000)},[]),
  ('extract_structured','Extract HTML tables/ARIA grids into JSON rows automatically, or extract cards/lists using a rowSelector + fields mapping (supports selector@attr)',{'tabId':TAB_ID,'tab':TAB_SEL,'frameId':P('integer','Target frame ID (default 0)',minimum=0),'rowSelector':P('string','CSS selector for each item/row when using fields schema extraction'),'fields':P('object','Map of output field name -> CSS selector (or selector@attr, .@attr, . for row text)'),'includeHidden':P('boolean','Include hidden rows/tables (default false)'),'limit':P('integer','Maximum rows to extract (1-500, default 100)',minimum=1,maximum=500)},[]),
  ('fill_form','Smart multi-field form filler: matches inputs/selects/checkboxes/radios/contenteditable by label, placeholder, name, id, or ref in one call and optionally clicks submit',{'tabId':TAB_ID,'tab':TAB_SEL,'frameId':P('integer','Target frame ID (default 0)',minimum=0),'formSelector':P('string','Optional CSS selector scoping the target <form> or container'),'fields':P('object','Map of field label/name/placeholder/selector/ref -> value (string or boolean for checkbox/radio)'),'submit':P('anyOf','Click submit button afterwards (true for form submit button, or selector/text string)',anyOf=[{'type':'boolean'},{'type':'string'}]),'afterSnapshot':AFTER_SNAP,'compact':COMPACT_OPT,'verbose':VERBOSE_OPT},['fields']),
  ('page_fetch','Execute an HTTP fetch() inside the controlled tab MAIN world using its cookies/Origin/CSRF session; enforces safety policy & redacts secrets',{'tabId':TAB_ID,'tab':TAB_SEL,'frameId':P('integer','Target frame ID (default 0)',minimum=0),'url':P('string','Absolute or relative URL to fetch'),'method':P('string','HTTP method (default GET)',enum=['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS']),'headers':P('object','Optional HTTP request headers object'),'body':P('anyOf','Request body string or JSON object',anyOf=[{'type':'string'},{'type':'object'}]),'credentials':P('string','Fetch credentials mode (default include)',enum=['include','same-origin','omit']),'maxChars':P('integer','Maximum response body chars to return (500-100000, default 16000)',minimum=500,maximum=100000)},['url']),
@@ -345,6 +363,46 @@ TOOLS += [
  ('replay_request','Replay a recorded HTTP request from diagnostics inside the page context with optional URL, method, headers, or body overrides',{'tabId':TAB_ID,'tab':TAB_SEL,'frameId':P('integer','Target frame ID (default 0)',minimum=0),'requestId':P('string','Exact recorded requestId to replay'),'urlPattern':P('string','Glob/substring URL pattern matching the latest recorded request'),'url':P('string','Override destination URL'),'method':P('string','Override HTTP method',enum=['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS']),'headers':P('object','Additional or overridden HTTP headers'),'body':P('anyOf','Override request body string or JSON object',anyOf=[{'type':'string'},{'type':'object'}]),'maxChars':P('integer','Maximum response body chars to return (500-100000, default 16000)',minimum=500,maximum=100000)},[]),
  ('bookmarks_and_history','Search Chrome bookmarks and browser visit history by query (URL secrets redacted)',{'query':P('string','Search keywords (empty string returns recent items)'),'source':P('string','Which Chrome store to search (default both)',enum=['bookmarks','history','both']),'daysBack':P('integer','Restrict history search to recent N days (1-365)',minimum=1,maximum=365),'limit':P('integer','Maximum items per source (1-100, default 20)',minimum=1,maximum=100)},[]),
  ('page_markdown','Convert visible page/article content cleanly into structured Markdown (headings, links, lists, tables, code blocks)',{'tabId':TAB_ID,'tab':TAB_SEL,'frameId':P('integer','Target frame ID (default 0)',minimum=0),'mainOnly':P('boolean','Prioritize main/article element and skip nav/footer/aside (default true)'),'maxChars':P('integer','Maximum Markdown characters to return (500-200000, default 30000)',minimum=500,maximum=200000)},[]),
+ ('responsive_workspace','Open and manage a live multi-viewport responsive testing workspace (full-page 2D multi-row grid via fit="page" in one tab, or tiled real Chrome windows via mode="windows") with auto CSS breakpoint detection (preset="auto") or custom viewports, parallel layout audit, synchronized scrolling, and overview screenshots',{
+  'action':P('string','Workspace action',enum=['open','audit','screenshot','navigate','scroll','update','status','close']),
+  'workspaceId':P('string','Target workspace ID (defaults to latest active workspace)'),
+  'url':P('string','Target URL for open or navigate (defaults to active/specified tab URL)'),
+  'path':P('string','Same-origin path (e.g. "/catalog") for navigate'),
+  'tabId':TAB_ID,
+  'tab':TAB_SEL,
+  'reuseTab':P('boolean','Reuse tabId instead of opening a dedicated workspace tab in grid mode (default false)'),
+  'mode':P('string','Workspace display mode: side-by-side grid in one tab (default) or tiled Chrome windows',enum=['grid','windows']),
+  'autoFallback':P('boolean','Automatically fall back from grid to tiled windows if the site blocks framing (default true)'),
+  'preset':P('string','Viewport bundle preset ("auto" inspects page CSS @media breakpoints to pick optimal viewports)',enum=['auto','core','mobile','tablet_desktop','full']),
+  'viewports':P('array','Custom list of viewports (1-8): device names (mobile-s, mobile, mobile-l, phablet, tablet, tablet-l, laptop, desktop, wide), integer widths, or {name, width, height, mobile, deviceScaleFactor} objects',minItems=1,maxItems=8,items={'anyOf':[
+   {'type':'string'},
+   {'type':'integer','minimum':280,'maximum':3840},
+   schema({
+    'name':P('string','Display label for this viewport'),
+    'width':P('integer','Viewport width in px (280-3840)',minimum=280,maximum=3840),
+    'height':P('integer','Viewport height in px (320-3840)',minimum=320,maximum=3840),
+    'mobile':P('boolean','Whether to emulate mobile viewport/touch'),
+    'deviceScaleFactor':P('number','Device pixel ratio (0 < dpr <= 4)',exclusiveMinimum=0,maximum=4),
+   },['width'])
+  ]}),
+  'viewport':P('anyOf','Single viewport name or width in px to focus for screenshot in windows mode',anyOf=[{'type':'string'},{'type':'integer','minimum':280,'maximum':3840}]),
+  'pages':P('array','List of same-origin paths to switch and audit inside the workspace (1-12 paths)',minItems=1,maxItems=12,items={'type':'string'}),
+  'allPages':P('boolean','When true on audit in grid mode, audit every page listed in pages'),
+  'height':P('integer','Default viewport height in px (320-3840)',minimum=320,maximum=3840),
+  'fit':P('string','Auto-fit layout in grid mode: page (default, 2D multi-row packing filling the whole browser viewport), width (single row), or height',enum=['page','width','height']),
+  'scale':P('number','Manual scale factor in grid mode (0 for auto, or 0.1-1.0)',minimum=0,maximum=1),
+  'syncScroll':P('boolean','Synchronize scrolling across viewports in grid mode (default true)'),
+  'autoAudit':P('boolean','Automatically run parallel layout audit after open, navigate, or update (default true)'),
+  'maxIssues':P('integer','Maximum issues per category per viewport (1-100, default 25)',minimum=1,maximum=100),
+  'waitMs':P('integer','Wait time in ms after frame load and font settlement (0-10000, default 500)',minimum=0,maximum=10000),
+  'y':P('integer','Vertical scroll offset in pixels for scroll action',minimum=0),
+  'percent':P('number','Vertical scroll percentage (0-100) for scroll action',minimum=0,maximum=100),
+  'captureScreenshot':P('boolean','Capture an overview screenshot right inside open (default false)'),
+  'screenshotPreset':P('string','Screenshot quality preset (default fast)',enum=['fast','normal','hd']),
+  'savePath':P('string','Optional local file path to save workspace screenshot'),
+  'returnImage':P('boolean','Include base64 image in MCP output when savePath is set (default false)'),
+  'windowType':P('string','Chrome window type for mode="windows" (default popup)',enum=['popup','normal']),
+ },['action']),
 ]
 
 def validate(value,spec,path='arguments'):
@@ -372,22 +430,27 @@ def validate(value,spec,path='arguments'):
   if spec.get('uniqueItems') and len({json.dumps(v,sort_keys=True) for v in value})!=len(value):raise ValueError(f'{path}: duplicate values')
   for i,item in enumerate(value):validate(item,spec.get('items',{}),f'{path}[{i}]')
  if kind in {'integer','number'}:
+  if not math.isfinite(value):raise ValueError(f'{path}: non-finite number')
   if value<spec.get('minimum',float('-inf')) or value>spec.get('maximum',float('inf')):raise ValueError(f'{path}: out of range')
   if 'exclusiveMinimum' in spec and value<=spec['exclusiveMinimum']:raise ValueError(f'{path}: out of range')
 
 TARGET_KEYS={'selector','ref','mark','text','role','name'}
 INSERT_TEXT_TARGET_KEYS={'selector','ref','mark','role','name','targetText'}
 
-def _is_sensitive_upload_path(resolved_str):
- if os.environ.get('MAX_BROWSER_ALLOW_SENSITIVE_UPLOAD')=='1':return False
+def _is_sensitive_upload_path(resolved_str,allow_env_override=True):
+ if allow_env_override and os.environ.get('MAX_BROWSER_ALLOW_SENSITIVE_UPLOAD')=='1':return False
  low=resolved_str.replace('\\','/').lower()
+ norm=low.rstrip('/')+'/'
  if any(low==p.rstrip('/') or low.startswith(p) for p in SENSITIVE_UPLOAD_EXACT_PREFIXES):return True
- return any(sub in low for sub in SENSITIVE_UPLOAD_SUBPATHS)
+ return any(sub in norm for sub in SENSITIVE_UPLOAD_SUBPATHS)
 
 def _check_safe_local_path(p_str,label='Path'):
  sp=Path(p_str)
+ if sp.is_symlink():
+  raise ValueError(f'{label} symlink is blocked: {p_str}')
+ resolved=str(sp.resolve())
  resolved_parent=str(sp.parent.resolve())
- if _is_sensitive_upload_path(str(sp)) or _is_sensitive_upload_path(resolved_parent):
+ if _is_sensitive_upload_path(str(sp),False) or _is_sensitive_upload_path(resolved,False) or _is_sensitive_upload_path(resolved_parent,False):
   raise ValueError(f'{label} in sensitive directory is blocked: {p_str}')
 
 def _has_templates(obj):
@@ -482,8 +545,13 @@ def validate_tool(name,args):
    resolved=path.resolve()
    if not resolved.is_file():raise ValueError('Upload requires an existing absolute file path: '+filename)
    if _is_sensitive_upload_path(str(resolved)):raise ValueError('Upload of sensitive path is blocked: '+filename)
- if name in {'screenshot','print_to_pdf','network_har_export'} and args.get('savePath'):
+ if name in {'screenshot','print_to_pdf','network_har_export','responsive_workspace'} and args.get('savePath'):
   _check_safe_local_path(args['savePath'],'Saving')
+ if name=='responsive_workspace' and isinstance(args.get('viewports'),list):
+  allowed_devices={'mobile-s','iphone-se','mobile','iphone','mobile-l','iphone-15','phablet','iphone-pro-max','tablet','ipad','tablet-l','ipad-landscape','laptop','desktop','wide','fhd'}
+  for idx,vp in enumerate(args['viewports']):
+   if isinstance(vp,str) and vp.strip().lower() not in allowed_devices:
+    raise ValueError(f'arguments.viewports[{idx}]: unknown device "{vp}". Allowed: {", ".join(sorted(allowed_devices))}')
  if name=='session_state':
   if args.get('savePath'):_check_safe_local_path(args['savePath'],'Saving session')
   if args.get('filePath'):
@@ -528,6 +596,8 @@ def compute_timeout(name,args):
   extra+=max(5.0,(args.get('maxSteps',15)*args.get('delayMs',120))/1000.0)
  if name=='audit_responsive':
   extra+=len(args.get('widths') or [375,768,1280,1440])*3.0
+ if name=='responsive_workspace':
+  extra+=25.0+(float(args.get('waitMs',500))/1000.0)+len(args.get('pages') or [])*6.0
  if name=='batch':
   extra+=max(25.0,len(args.get('actions') or [])*3.0)
  return max(45.0,min(120.0,20.0+extra))
@@ -549,6 +619,13 @@ def _send_browser(name,args,meta=None,timeout_sec=None):
   d=json.loads(raw)
   if 'error' in d:raise RuntimeError(d['error'])
   return d['result']
+
+def _write_private_text(sp,raw_txt):
+ sp.parent.mkdir(parents=True,exist_ok=True)
+ fd=os.open(str(sp),os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+ with os.fdopen(fd,'w',encoding='utf-8') as f:
+  f.write(raw_txt)
+ os.chmod(sp,0o600)
 
 def _save_b64_file(path_str,b64_data):
  p=Path(path_str)
@@ -590,20 +667,17 @@ def _run_single_tool(name,args,meta):
 
  if name=='session_state' and args.get('action')=='export' and args.get('savePath') and isinstance(res,dict) and 'data' in res:
   sp=Path(args['savePath'])
-  sp.parent.mkdir(parents=True,exist_ok=True)
   raw_txt=json.dumps(res.pop('data'),ensure_ascii=False,indent=2)
-  sp.write_text(raw_txt,encoding='utf-8')
-  os.chmod(sp,0o600)
+  _write_private_text(sp,raw_txt)
   res['savedPath']=str(sp)
   res['sizeBytes']=len(raw_txt.encode('utf-8'))
   return res
 
  if name=='network_har_export' and args.get('savePath') and isinstance(res,dict) and 'log' in res:
   sp=Path(args['savePath'])
-  sp.parent.mkdir(parents=True,exist_ok=True)
   har_obj={'log':res['log']} if args.get('returnLog') else {'log':res.pop('log')}
   raw_txt=json.dumps(har_obj,ensure_ascii=False,indent=2)
-  sp.write_text(raw_txt,encoding='utf-8')
+  _write_private_text(sp,raw_txt)
   res['savedPath']=str(sp)
   res['sizeBytes']=len(raw_txt.encode('utf-8'))
   return res
@@ -621,7 +695,7 @@ def _run_single_tool(name,args,meta):
   if args.get('returnBase64'):out['data']=res['data']
   return out
 
- if name=='screenshot' and args.get('savePath') and isinstance(res,dict):
+ if name in {'screenshot','responsive_workspace'} and args.get('savePath') and isinstance(res,dict):
   save_p=Path(args['savePath'])
   if 'tiles' in res and isinstance(res['tiles'],list):
    saved_files=[]
@@ -726,6 +800,9 @@ def format_mcp_content(name,value):
  if name=='visual_diff' and isinstance(value,dict) and 'diffImage' in value:
   meta={k:v for k,v in value.items() if k!='diffImage'}
   return [{'type':'image','data':value['diffImage'],'mimeType':value.get('mimeType','image/png')},{'type':'text','text':json.dumps(meta,ensure_ascii=False)}]
+ if name=='responsive_workspace' and isinstance(value,dict) and 'image' in value:
+  meta={k:v for k,v in value.items() if k!='image'}
+  return [{'type':'image','data':value['image'],'mimeType':value.get('mimeType','image/png')},{'type':'text','text':json.dumps(meta,ensure_ascii=False)}]
  if name=='batch':
   items=[]
   for step in value['steps']:
@@ -739,11 +816,60 @@ def format_mcp_content(name,value):
   return items
  return [{'type':'text','text':json.dumps(value,ensure_ascii=False)}]
 
+def _start_mcp_presence():
+ stop_evt=threading.Event()
+ sock_lock=threading.Lock()
+ sock_holder=[None]
+ def loop():
+  while not stop_evt.is_set():
+   s=None
+   try:
+    if not Path(SOCKET).exists():
+     stop_evt.wait(0.5);continue
+    s=socket.socket(socket.AF_UNIX)
+    s.settimeout(2.0)
+    s.connect(SOCKET)
+    s.sendall(json.dumps({'_presence':True,'clientId':CLIENT_ID}).encode()+b'\n')
+    s.makefile('rb').readline(4096)
+    s.settimeout(None)
+    with sock_lock:
+     if stop_evt.is_set():
+      s.close();break
+     sock_holder[0]=s
+    while not stop_evt.is_set():
+     if not s.recv(256):break
+   except OSError:
+    pass
+   finally:
+    with sock_lock:
+     if sock_holder[0] is s:sock_holder[0]=None
+    if s is not None:
+     try:s.close()
+     except OSError:pass
+   if not stop_evt.is_set():stop_evt.wait(0.5)
+ threading.Thread(target=loop,daemon=True).start()
+ def stop():
+  stop_evt.set()
+  with sock_lock:
+   s=sock_holder[0];sock_holder[0]=None
+  if s is not None:
+   try:s.shutdown(socket.SHUT_RDWR)
+   except OSError:pass
+   try:s.close()
+   except OSError:pass
+ return stop
+
 def mcp(profile=None):
  active_profile=profile or get_profile()
  visible_tools=get_profile_tools(active_profile)
  all_tool_names={t[0] for t in TOOLS}
  write_lock=threading.Lock()
+ stop_presence=None
+ try:
+  sys.stdin.fileno()
+  if hasattr(sys.stdin,'buffer'):stop_presence=_start_mcp_presence()
+ except Exception:
+  pass
  def send_json(obj):
   line=json.dumps(obj)
   with write_lock:print(line,flush=True)
@@ -754,25 +880,28 @@ def mcp(profile=None):
    send_json({'jsonrpc':'2.0','id':rid,'result':{'content':format_mcp_content(name,value),**({'isError':True} if is_err else {})}})
   except Exception as e:
    send_json({'jsonrpc':'2.0','id':rid,'result':{'isError':True,'content':[{'type':'text','text':str(e)}]}})
- with ThreadPoolExecutor(max_workers=16) as executor:
-  for line in sys.stdin:
-   req=None
-   try:
-    req=json.loads(line);method=req.get('method');rid=req.get('id')
-    if rid is None:continue
-    if method=='initialize':
-     proto=(req.get('params') or {}).get('protocolVersion') or '2024-11-05'
-     send_json({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':proto,'capabilities':{'tools':{}},'serverInfo':{'name':'Max Browser','version':VERSION}}})
-    elif method=='ping':send_json({'jsonrpc':'2.0','id':rid,'result':{}})
-    elif method=='tools/list':send_json({'jsonrpc':'2.0','id':rid,'result':{'tools':[{'name':n,'description':d,'inputSchema':schema(p,r)} for n,d,p,r in visible_tools]}})
-    elif method=='tools/call':
-     params=req['params'];name=params['name'];args=params.get('arguments',{})
-     if name not in all_tool_names:raise ValueError('Unknown tool')
-     executor.submit(run_call,rid,name,args)
-    else:
-     send_json({'jsonrpc':'2.0','id':rid,'error':{'code':-32601,'message':'Method not found'}})
-   except Exception as e:
-    if req and req.get('id') is not None:send_json({'jsonrpc':'2.0','id':req['id'],'error':{'code':-32603,'message':str(e)}})
+ try:
+  with ThreadPoolExecutor(max_workers=16) as executor:
+   for line in sys.stdin:
+    req=None
+    try:
+     req=json.loads(line);method=req.get('method');rid=req.get('id')
+     if rid is None:continue
+     if method=='initialize':
+      proto=(req.get('params') or {}).get('protocolVersion') or '2024-11-05'
+      send_json({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':proto,'capabilities':{'tools':{}},'serverInfo':{'name':'Max Browser','version':VERSION}}})
+     elif method=='ping':send_json({'jsonrpc':'2.0','id':rid,'result':{}})
+     elif method=='tools/list':send_json({'jsonrpc':'2.0','id':rid,'result':{'tools':[{'name':n,'description':d,'inputSchema':schema(p,r)} for n,d,p,r in visible_tools]}})
+     elif method=='tools/call':
+      params=req['params'];name=params['name'];args=params.get('arguments',{})
+      if name not in all_tool_names:raise ValueError('Unknown tool')
+      executor.submit(run_call,rid,name,args)
+     else:
+      send_json({'jsonrpc':'2.0','id':rid,'error':{'code':-32601,'message':'Method not found'}})
+    except Exception as e:
+     if req and req.get('id') is not None:send_json({'jsonrpc':'2.0','id':req['id'],'error':{'code':-32603,'message':str(e)}})
+ finally:
+  if stop_presence is not None:stop_presence()
 
 if __name__=='__main__':
  if '--native' in sys.argv:native()

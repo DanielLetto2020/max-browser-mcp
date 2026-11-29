@@ -40,7 +40,9 @@ async function pageOperation(operation, a = {}) {
     el.id === 'max-som-overlay' ||
     el.id === 'max-highlight-overlay' ||
     el.id === 'max-grid-overlay' ||
-    !!el.closest?.('#max-browser-control-indicator, #max-som-overlay, #max-highlight-overlay, #max-grid-overlay')
+    el.id === 'max-rw-root' ||
+    el.getAttribute?.('data-max-browser-overlay') === '1' ||
+    !!el.closest?.('#max-browser-control-indicator, #max-som-overlay, #max-highlight-overlay, #max-grid-overlay, #max-rw-root')
   );
   const SKIP_TAGS = new Set(['script', 'style', 'meta', 'link', 'title', 'noscript', 'template']);
   const PHRASING_TAGS = new Set(['span', 'strong', 'em', 'b', 'i', 'small', 'code', 'u', 's', 'sub', 'sup', 'mark', 'abbr', 'time']);
@@ -784,24 +786,89 @@ async function pageOperation(operation, a = {}) {
     return marks;
   }
 
-  if (operation === 'audit_layout') {
-    const maxIssues = a.maxIssues ?? 50;
-    const vw = window.innerWidth, vh = window.innerHeight;
-    const sw = document.documentElement.scrollWidth;
+  function compactSelector(el) {
+    if (!el || el.nodeType !== 1) return '';
+    const part = node => {
+      const tag = node.tagName.toLowerCase();
+      if (node.id && /^[A-Za-z_][\w-]*$/.test(node.id)) return `${tag}#${node.id}`;
+      const cls = typeof node.className === 'string'
+        ? node.className.trim().split(/\s+/).filter(c => c && /^[A-Za-z_][\w-]*$/.test(c)).slice(0, 2)
+        : [];
+      return cls.length ? `${tag}.${cls.join('.')}` : tag;
+    };
+    const self = part(el);
+    if (el.id && /^[A-Za-z_][\w-]*$/.test(el.id)) return self;
+    const p = el.parentElement;
+    if (!p || p.tagName === 'BODY' || p.tagName === 'HTML') return self;
+    return `${part(p)} > ${self}`;
+  }
+
+  function auditDocumentLayout(doc = document, win = window, opts = {}) {
+    const maxIssues = opts.maxIssues ?? 50;
+    const minTouchTarget = opts.minTouchTarget ?? 24;
+    const includeSelector = !!opts.includeSelector;
+    const isSameDoc = doc === document;
+    const cStyle = el => (win?.getComputedStyle ? win.getComputedStyle(el) : getComputedStyle(el));
+    const vw = win.innerWidth, vh = win.innerHeight;
+    const docEl = doc.documentElement;
+    const sw = docEl?.scrollWidth ?? vw;
+    const sh = docEl?.scrollHeight ?? vh;
     const overflow = [], brokenImages = [], clippedText = [], smallTargets = [], overlapping = [];
     const interactiveRects = [];
     const hScrollCache = new WeakMap();
+    const docParentVisCache = new WeakMap();
+    const docParentChainVisible = node => {
+      let cur = node;
+      const chain = [];
+      while (cur && cur.nodeType === 1) {
+        if (docParentVisCache.has(cur)) {
+          const cached = docParentVisCache.get(cur);
+          for (const c of chain) docParentVisCache.set(c, cached);
+          return cached;
+        }
+        chain.push(cur);
+        if (cur.hasAttribute?.('inert')) {
+          for (const c of chain) docParentVisCache.set(c, false);
+          return false;
+        }
+        const st = cStyle(cur);
+        if (st.display === 'none' || st.opacity === '0') {
+          for (const c of chain) docParentVisCache.set(c, false);
+          return false;
+        }
+        cur = cur.parentElement || cur.getRootNode?.()?.host || null;
+      }
+      for (const c of chain) docParentVisCache.set(c, true);
+      return true;
+    };
+    const docVisible = (el, preStyle, preRect) => {
+      if (isSameDoc) return visible(el, preStyle, preRect);
+      if (!el || !el.isConnected) return false;
+      const style = preStyle || cStyle(el);
+      if (style.visibility === 'hidden' || style.visibility === 'collapse' || style.display === 'none' || style.opacity === '0') return false;
+      if (el.hasAttribute?.('inert')) return false;
+      if (style.display !== 'contents' && typeof el.getClientRects === 'function') {
+        const rects = el.getClientRects();
+        if (!rects || !rects.length) return false;
+      }
+      const r = preRect || el.getBoundingClientRect();
+      if (r.width <= 0 && r.height <= 0) return false;
+      const parent = el.parentElement || el.getRootNode?.()?.host || null;
+      if (parent && !docParentChainVisible(parent)) return false;
+      return true;
+    };
+    const docInViewport = r => r.width > 0 && r.height > 0 && r.top < vh && r.bottom > 0 && r.left < vw && r.right > 0;
     const hasHorizontalScrollAncestor = el => {
       let cur = el.parentElement || el.getRootNode?.()?.host || null;
       const chain = [];
-      while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
+      while (cur && cur.nodeType === 1 && cur !== docEl) {
         if (hScrollCache.has(cur)) {
           const v = hScrollCache.get(cur);
           for (const c of chain) hScrollCache.set(c, v);
           return v;
         }
         chain.push(cur);
-        const st = getComputedStyle(cur);
+        const st = cStyle(cur);
         if (['auto', 'scroll', 'hidden', 'clip'].includes(st.overflowX)) {
           for (const c of chain) hScrollCache.set(c, true);
           return true;
@@ -815,39 +882,54 @@ async function pageOperation(operation, a = {}) {
       let fixed = ownStyle.position === 'fixed' || ownStyle.position === 'sticky';
       let scroller = null;
       let cur = el.parentElement || el.getRootNode?.()?.host || null;
-      while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
-        const st = getComputedStyle(cur);
+      while (cur && cur.nodeType === 1 && cur !== docEl) {
+        const st = cStyle(cur);
         if (!fixed && (st.position === 'fixed' || st.position === 'sticky')) fixed = true;
         if (!scroller && ['auto', 'scroll', 'hidden', 'clip'].includes(st.overflowY)) scroller = cur;
         cur = cur.parentElement || cur.getRootNode?.()?.host || null;
       }
       return { fixed, scroller };
     };
+    const collectEls = () => {
+      if (isSameDoc) return all('*');
+      const rList = roots(doc);
+      if (rList.length === 1) return Array.from(doc.querySelectorAll('*'));
+      return rList.flatMap(rt => Array.from(rt.querySelectorAll('*')));
+    };
 
-    for (const el of all('*')) {
+    for (const el of collectEls()) {
       if (isOverlay(el)) continue;
       const tag = el.tagName.toLowerCase();
       if (SKIP_TAGS.has(tag)) continue;
-      const style = getComputedStyle(el);
+      const style = cStyle(el);
       const r = el.getBoundingClientRect();
-      if (!visible(el, style, r) || r.width <= 0 || r.height <= 0) continue;
+      if (!docVisible(el, style, r) || r.width <= 0 || r.height <= 0) continue;
       const label = (name(el) || tag).slice(0, 60);
-      const item = () => ({ ref: ref(el), tag, id: el.id || undefined, name: label || undefined, rect: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) } });
+      const item = () => ({
+        ...(isSameDoc ? { ref: ref(el) } : {}),
+        tag,
+        id: el.id || undefined,
+        name: label || undefined,
+        ...(includeSelector ? { selector: compactSelector(el) } : {}),
+        rect: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
+      });
 
       if (overflow.length < maxIssues && (r.right > vw + 2 || r.left < -2) && !hasHorizontalScrollAncestor(el)) {
-        overflow.push({ ...item(), right: Math.round(r.right), left: Math.round(r.left) });
+        overflow.push({ ...item(), right: Math.round(r.right), left: Math.round(r.left), ...(r.right < 0 ? { offscreenLeft: true } : {}) });
       }
-      if (tag === 'img' && brokenImages.length < maxIssues && el.complete && el.naturalWidth === 0 && !(el.loading === 'lazy' && !inViewport(el, r))) {
+      if (tag === 'img' && brokenImages.length < maxIssues && el.complete && el.naturalWidth === 0 && !(el.loading === 'lazy' && !docInViewport(r))) {
         brokenImages.push({ ...item(), src: (el.currentSrc || el.getAttribute('src') || '').slice(0, 200) });
       }
       const onlyPhrasing = el.childElementCount === 0 || Array.from(el.children).every(ch => PHRASING_TAGS.has(ch.tagName.toLowerCase()));
-      if (clippedText.length < maxIssues && onlyPhrasing && (el.innerText || '').trim().length > 0 &&
+      const isSrOnly = (r.width <= 2 && r.height <= 2 && ['hidden', 'clip'].includes(style.overflowX) && ['hidden', 'clip'].includes(style.overflowY)) ||
+        /\b(sr-only|visually-hidden)\b/i.test(String(el.className || ''));
+      if (!isSrOnly && clippedText.length < maxIssues && onlyPhrasing && (el.innerText || '').trim().length > 0 &&
           ((['hidden', 'clip'].includes(style.overflowX) && el.scrollWidth > el.clientWidth + 3) ||
            (['hidden', 'clip'].includes(style.overflowY) && el.scrollHeight > el.clientHeight + 3))) {
         clippedText.push({ ...item(), scrollWidth: el.scrollWidth, clientWidth: el.clientWidth, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight });
       }
       if (isInteractive(el)) {
-        if (smallTargets.length < maxIssues && (r.width < 24 || r.height < 24)) smallTargets.push(item());
+        if (smallTargets.length < maxIssues && (r.width < minTouchTarget || r.height < minTouchTarget)) smallTargets.push(item());
         if (interactiveRects.length < 250) interactiveRects.push({ el, r, info: item(), ctx: contextKey(el, style) });
       }
     }
@@ -867,25 +949,32 @@ async function pageOperation(operation, a = {}) {
       }
     }
     return {
-      url: location.href,
+      url: doc.location?.href || win.location?.href || '',
       viewport: { width: vw, height: vh },
       scrollWidth: sw,
+      scrollHeight: sh,
       hasHorizontalOverflow: sw > vw + 1,
       counts: { overflow: overflow.length, brokenImages: brokenImages.length, clippedText: clippedText.length, overlappingInteractive: overlapping.length, smallTouchTargets: smallTargets.length },
       issues: { overflow, brokenImages, clippedText, overlappingInteractive: overlapping, smallTouchTargets: smallTargets },
     };
   }
 
+  if (operation === 'audit_layout') {
+    return auditDocumentLayout(document, window, a);
+  }
+
   if (operation === 'storage_get') {
     const SECRET_KEY = /(token|secret|password|passwd|pwd|auth|jwt|session|sid|api_?key|credential|cookie|csrf|xsrf)/i;
     const JWT_VAL = /^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*$/;
-    const JSON_SECRET = /"(?:password|passwd|pwd|token|access_token|refresh_token|id_token|secret|client_secret|api_?key|authorization|jwt|session_id|csrf_token)"\s*:\s*"[^"]*"/gi;
+    const JWT_EMBED = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g;
+    const JSON_SECRET = /("(?:password|passwd|pwd|token|access_?token|refresh_?token|id_?token|secret|secret_?token|auth_?token|client_?secret|private_?key|api_?key|authorization|jwt|session_?id|csrf_?token)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi;
     const redactVal = (k, val) => {
       if (a.redact === false) return val;
       if (SECRET_KEY.test(k)) return '[redacted]';
       if (JWT_VAL.test(val.trim()) || /^Bearer\s+\S+/i.test(val.trim())) return '[redacted]';
-      if (val.includes('"')) return val.replace(JSON_SECRET, m => m.replace(/:\s*"[^"]*"$/, ':"[redacted]"'));
-      return val;
+      let out = val.replace(JWT_EMBED, '[redacted-jwt]');
+      if (out.includes('"')) out = out.replace(JSON_SECRET, '$1"[redacted]"');
+      return out;
     };
     const readStore = store => {
       const out = {};
@@ -1796,6 +1885,768 @@ async function pageOperation(operation, a = {}) {
     });
   }
 
+  if (operation === 'detect_breakpoints') {
+    const bpSet = new Set();
+    const rx = /(?:min|max)-width\s*:\s*([\d.]+)\s*(px|em|rem)/gi;
+    const scanRuleList = rules => {
+      if (!rules) return;
+      for (const rule of rules) {
+        if (rule.type === 4 || rule.media?.mediaText) {
+          const mt = rule.media?.mediaText || rule.conditionText || '';
+          rx.lastIndex = 0;
+          let m;
+          while ((m = rx.exec(mt)) !== null) {
+            const raw = parseFloat(m[1]);
+            const unit = m[2].toLowerCase();
+            const px = Math.round(unit === 'px' ? raw : raw * 16);
+            if (px >= 280 && px <= 2560) bpSet.add(px);
+          }
+          if (rule.cssRules) scanRuleList(rule.cssRules);
+        } else if (rule.type === 3 && rule.styleSheet) {
+          try { scanRuleList(rule.styleSheet.cssRules); } catch {}
+        } else if (rule.cssRules) {
+          scanRuleList(rule.cssRules);
+        }
+      }
+    };
+    for (const sheet of Array.from(document.styleSheets || [])) {
+      try {
+        if (sheet.media?.mediaText) {
+          rx.lastIndex = 0;
+          let m;
+          while ((m = rx.exec(sheet.media.mediaText)) !== null) {
+            const raw = parseFloat(m[1]);
+            const unit = m[2].toLowerCase();
+            const px = Math.round(unit === 'px' ? raw : raw * 16);
+            if (px >= 280 && px <= 2560) bpSet.add(px);
+          }
+        }
+        scanRuleList(sheet.cssRules);
+      } catch {}
+    }
+    const vpMeta = document.querySelector('meta[name="viewport"]')?.getAttribute('content') || '';
+    const detectedBreakpoints = Array.from(bpSet).sort((x, y) => x - y);
+    return {
+      url: location.href,
+      origin: location.origin,
+      pathname: location.pathname + location.search,
+      hasViewportMeta: !!vpMeta,
+      viewportMeta: vpMeta || null,
+      detectedBreakpoints,
+      hints: {
+        hasNav: !!document.querySelector('nav, [role="navigation"]'),
+        hasTable: !!document.querySelector('table, [role="grid"]'),
+        hasGrid: !!document.querySelector('[class*="grid"], [class*="catalog"], [class*="cards"]'),
+        docHeight: document.documentElement?.scrollHeight || 0,
+      },
+    };
+  }
+
+  if (operation === 'responsive_grid_mount' || operation === 'responsive_grid_audit' ||
+      operation === 'responsive_grid_navigate' || operation === 'responsive_grid_scroll' ||
+      operation === 'responsive_grid_update' || operation === 'responsive_grid_close') {
+    const vpKey = vp => `${vp.name || vp.width}x${vp.height}`;
+    const resolveSameOriginUrl = rawPath => {
+      const origin = location.origin;
+      if (!rawPath) return (location.pathname || '/') + (location.search || '');
+      const trimmed = String(rawPath).trim();
+      if (/^https?:/i.test(trimmed) || trimmed.startsWith('//')) {
+        const u = new URL(trimmed, origin);
+        if (u.origin !== origin) throw Error(`Cross-origin URL "${u.origin}" cannot be opened inside same-origin grid (${origin})`);
+        return u.pathname + u.search + u.hash;
+      }
+      if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+        throw Error('Invalid scheme in same-origin grid URL');
+      }
+      return trimmed.startsWith('/') ? trimmed : '/' + trimmed;
+    };
+
+    const getFrameAccess = entry => {
+      try {
+        const f = entry.iframe;
+        const win = f.contentWindow;
+        const doc = f.contentDocument || win?.document;
+        if (!doc || !doc.documentElement) return { blocked: true, reason: 'No document access' };
+        const href = String(doc.location?.href || '');
+        if (!href || href.startsWith('chrome-error://') || (href === 'about:blank' && /^https?:/i.test(entry.targetUrl || ''))) {
+          return { blocked: true, reason: href ? `Blocked (${href})` : 'Empty document' };
+        }
+        return { blocked: false, doc, win, href };
+      } catch (e) {
+        return { blocked: true, reason: String(e?.message || e) };
+      }
+    };
+
+    const waitGridFrames = async (grid, waitMs = 450, loadTimeoutMs = 10000) => {
+      const timeout = Math.min(12000, Math.max(1000, loadTimeoutMs));
+      await Promise.all(grid.entries.map(entry => entry.loadPromise || Promise.resolve()));
+      await Promise.all(grid.entries.map(async entry => {
+        const acc = getFrameAccess(entry);
+        entry.blocked = acc.blocked;
+        entry.blockReason = acc.reason || null;
+        if (!acc.blocked) {
+          try {
+            if (acc.doc.fonts?.ready) {
+              await Promise.race([acc.doc.fonts.ready, tick(1200)]);
+            }
+          } catch {}
+          const cw = acc.doc.documentElement?.clientWidth;
+          if (cw && cw < entry.vp.width) {
+            entry.iframe.style.width = `${entry.vp.width + (entry.vp.width - cw)}px`;
+          }
+          if (entry.badge) {
+            entry.badge.textContent = 'Ready';
+            entry.badge.className = 'mrw-badge';
+          }
+        } else if (entry.badge) {
+          entry.badge.textContent = 'Blocked';
+          entry.badge.className = 'mrw-badge err';
+        }
+      }));
+      if (waitMs > 0) await tick(Math.min(waitMs, 5000));
+      const allBlocked = grid.entries.length > 0 && grid.entries.every(e => e.blocked);
+      grid.blockedByFramePolicy = allBlocked;
+      return {
+        timeoutUsed: timeout,
+        blockedByFramePolicy: allBlocked,
+        frames: grid.entries.map(e => ({
+          name: e.vp.name,
+          width: e.vp.width,
+          height: e.vp.height,
+          mobile: !!e.vp.mobile,
+          blocked: !!e.blocked,
+          ...(e.blockReason ? { reason: e.blockReason } : {}),
+        })),
+      };
+    };
+
+    const computeScaleForRows = (rows, availW, availH) => {
+      const rowWidths = rows.map(r => r.reduce((s, vp) => s + vp.width + 16, 0));
+      const rowScalesW = rows.map((r, i) => (availW - 14 * Math.max(0, r.length - 1)) / Math.max(1, rowWidths[i]));
+      const kW = Math.min(1, ...rowScalesW);
+      const headerAndGapsH = rows.length * 26 + Math.max(0, rows.length - 1) * 14;
+      const sumRowH = rows.reduce((s, r) => s + Math.max(...r.map(vp => vp.height)), 0);
+      const kH = Math.min(1, (availH - headerAndGapsH) / Math.max(1, sumRowH));
+      const k = Math.max(0.12, Math.min(1, Math.floor(Math.min(kW, kH) * 1000) / 1000));
+      const minW = Math.min(...rowWidths);
+      const maxW = Math.max(...rowWidths);
+      const balance = maxW > 0 ? minW / maxW : 1;
+      return { k, balance };
+    };
+
+    const computeGridLayout = grid => {
+      const active = grid.viewports.filter(vp => !grid.disabledKeys.has(vpKey(vp))).slice().sort((a, b) => a.width - b.width);
+      if (!active.length) return { scale: 0.5, rows: [] };
+      const barH = grid.bar?.offsetHeight || 48;
+      const availW = Math.max(320, window.innerWidth - 28);
+      const availH = Math.max(300, window.innerHeight - barH - 28);
+
+      if (grid.scale > 0) {
+        if (grid.fit === 'page') {
+          const rows = [];
+          let cur = [];
+          let curW = 0;
+          for (const vp of active) {
+            const needW = (vp.width + 16) * grid.scale + (cur.length ? 14 : 0);
+            if (cur.length && curW + needW > availW) {
+              rows.push(cur);
+              cur = [vp];
+              curW = (vp.width + 16) * grid.scale;
+            } else {
+              cur.push(vp);
+              curW += needW;
+            }
+          }
+          if (cur.length) rows.push(cur);
+          return { scale: grid.scale, rows };
+        }
+        return { scale: grid.scale, rows: [active] };
+      }
+
+      if (grid.fit === 'width') {
+        const totalW = active.reduce((s, vp) => s + vp.width + 16, 0);
+        const k = Math.max(0.12, Math.min(1, Math.floor(((availW - 14 * Math.max(0, active.length - 1)) / Math.max(1, totalW)) * 1000) / 1000));
+        return { scale: k, rows: [active] };
+      }
+
+      if (grid.fit === 'height') {
+        const maxH = Math.max(...active.map(vp => vp.height));
+        const k = Math.max(0.12, Math.min(1, Math.floor(((availH - 26) / Math.max(1, maxH)) * 1000) / 1000));
+        return { scale: k, rows: [active] };
+      }
+
+      // fit === 'page': 2D multi-row partition maximizing uniform viewport scale
+      const candidates = [[active]];
+      for (let i = 1; i < active.length; i++) {
+        candidates.push([active.slice(0, i), active.slice(i)]);
+      }
+      if (active.length >= 4) {
+        for (let i = 1; i < active.length - 1; i++) {
+          for (let j = i + 1; j < active.length; j++) {
+            candidates.push([active.slice(0, i), active.slice(i, j), active.slice(j)]);
+          }
+        }
+      }
+      let best = { k: 0, balance: 0, rows: [active] };
+      for (const rows of candidates) {
+        const { k, balance } = computeScaleForRows(rows, availW, availH);
+        if (k > best.k + 0.005 || (Math.abs(k - best.k) <= 0.005 && balance > best.balance)) {
+          best = { k, balance, rows };
+        }
+      }
+      return { scale: best.k, rows: best.rows };
+    };
+
+    const renderGridFrames = grid => {
+      if (!grid.wrap) return;
+      grid.wrap.textContent = '';
+      grid.entries = [];
+      const layout = computeGridLayout(grid);
+      const k = layout.scale;
+      grid.currentScale = k;
+      grid.currentRows = layout.rows;
+      if (grid.scaleValEl) {
+        grid.scaleValEl.textContent = grid.scale > 0 ? `${Math.round(grid.scale * 100)}%` : `auto ${Math.round(k * 100)}%`;
+      }
+      if (grid.fitBtn) {
+        grid.fitBtn.className = 'mrw-btn' + (grid.scale === 0 ? ' on' : '');
+        grid.fitBtn.textContent = grid.fit === 'page' ? 'Fit page' : (grid.fit === 'width' ? 'Fit row' : 'Fit height');
+      }
+      const url = grid.origin + grid.currentPage;
+      for (const rowVps of layout.rows) {
+        const rowEl = document.createElement('div');
+        rowEl.className = 'mrw-row';
+        for (const vp of rowVps) {
+          const cell = document.createElement('div');
+          cell.className = 'mrw-cell';
+
+          const cap = document.createElement('div');
+          cap.className = 'mrw-cap';
+          const titleWrap = document.createElement('span');
+          titleWrap.className = 'mrw-title';
+          titleWrap.textContent = `${vp.name} · ${vp.width}×${vp.height}`;
+          const rightWrap = document.createElement('span');
+          rightWrap.className = 'mrw-cap-right';
+          const badge = document.createElement('span');
+          badge.className = 'mrw-badge';
+          badge.textContent = 'Loading…';
+          const openLink = document.createElement('a');
+          openLink.className = 'mrw-ext';
+          openLink.href = url;
+          openLink.target = '_blank';
+          openLink.rel = 'noopener noreferrer';
+          openLink.textContent = '↗';
+          rightWrap.append(badge, openLink);
+          cap.append(titleWrap, rightWrap);
+
+          const box = document.createElement('div');
+          box.className = 'mrw-box';
+          box.style.width = `${Math.max(40, Math.round(vp.width * k))}px`;
+          box.style.height = `${Math.max(40, Math.round(vp.height * k))}px`;
+
+          const f = document.createElement('iframe');
+          f.className = 'mrw-frame';
+          f.style.width = `${vp.width}px`;
+          f.style.height = `${vp.height}px`;
+          f.style.transform = `scale(${k})`;
+          f.setAttribute('data-vp-width', String(vp.width));
+
+          const entry = { key: vpKey(vp), vp, cell, box, iframe: f, badge, targetUrl: url, blocked: false, loadPromise: null };
+          entry.loadPromise = new Promise(resolve => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              resolve();
+            };
+            const timer = setTimeout(finish, Math.min(12000, grid.loadTimeoutMs || 10000));
+            f.addEventListener('load', () => {
+              try {
+                const doc = f.contentDocument;
+                const win = f.contentWindow;
+                const cw = doc?.documentElement?.clientWidth;
+                if (cw && cw < vp.width) f.style.width = `${vp.width + (vp.width - cw)}px`;
+                if (win && !win.__mrwScrollBound) {
+                  win.__mrwScrollBound = true;
+                  win.addEventListener('scroll', () => {
+                    if (!grid.syncScroll || grid._syncingScroll) return;
+                    const de = doc.documentElement;
+                    const maxS = Math.max(1, (de.scrollHeight || 0) - win.innerHeight);
+                    const ratio = Math.max(0, Math.min(1, win.scrollY / maxS));
+                    grid._syncingScroll = true;
+                    try {
+                      for (const other of grid.entries) {
+                        if (other === entry || other.blocked) continue;
+                        try {
+                          const oWin = other.iframe.contentWindow;
+                          const oDoc = other.iframe.contentDocument;
+                          if (!oWin || !oDoc?.documentElement) continue;
+                          const oMax = Math.max(0, oDoc.documentElement.scrollHeight - oWin.innerHeight);
+                          oWin.scrollTo({ left: 0, top: Math.round(oMax * ratio), behavior: 'instant' });
+                        } catch {}
+                      }
+                    } finally {
+                      clearTimeout(grid._syncTimer);
+                      grid._syncTimer = setTimeout(() => { grid._syncingScroll = false; }, 25);
+                    }
+                  }, { passive: true });
+                }
+              } catch {}
+              finish();
+            }, { once: true });
+            f.addEventListener('error', finish, { once: true });
+          });
+
+          f.src = url;
+          box.appendChild(f);
+          cell.append(cap, box);
+          rowEl.appendChild(cell);
+          grid.entries.push(entry);
+        }
+        grid.wrap.appendChild(rowEl);
+      }
+    };
+
+    const runGridAudit = (grid, maxIssues = 25) => {
+      const viewportsReport = [];
+      const cleanViewports = [];
+      const failingViewports = [];
+      let totalIssues = 0;
+      let auditedCount = 0;
+      let blockedCount = 0;
+      for (const entry of grid.entries) {
+        const acc = getFrameAccess(entry);
+        entry.blocked = acc.blocked;
+        if (acc.blocked) {
+          blockedCount++;
+          if (entry.badge) {
+            entry.badge.textContent = 'Blocked';
+            entry.badge.className = 'mrw-badge err';
+          }
+          viewportsReport.push({
+            name: entry.vp.name,
+            width: entry.vp.width,
+            height: entry.vp.height,
+            mobile: !!entry.vp.mobile,
+            blocked: true,
+            reason: acc.reason || 'Blocked by frame policy',
+          });
+          continue;
+        }
+        auditedCount++;
+        const minTouchTarget = entry.vp.width <= 480 ? 32 : 24;
+        const rep = auditDocumentLayout(acc.doc, acc.win, { maxIssues, minTouchTarget, includeSelector: true });
+        const issueSum = Object.values(rep.counts).reduce((s, n) => s + n, 0) + (rep.hasHorizontalOverflow && rep.counts.overflow === 0 ? 1 : 0);
+        totalIssues += issueSum;
+        if (issueSum === 0 && !rep.hasHorizontalOverflow) {
+          cleanViewports.push(entry.vp.name);
+          if (entry.badge) {
+            entry.badge.textContent = 'OK';
+            entry.badge.className = 'mrw-badge ok';
+          }
+        } else {
+          failingViewports.push(entry.vp.name);
+          const severe = rep.hasHorizontalOverflow || rep.counts.overflow > 0 || rep.counts.brokenImages > 0 || rep.counts.overlappingInteractive > 0;
+          if (entry.badge) {
+            entry.badge.textContent = `⚠ ${issueSum}`;
+            entry.badge.className = severe ? 'mrw-badge err' : 'mrw-badge warn';
+          }
+        }
+        viewportsReport.push({
+          name: entry.vp.name,
+          width: entry.vp.width,
+          height: entry.vp.height,
+          mobile: !!entry.vp.mobile,
+          blocked: false,
+          hasHorizontalOverflow: rep.hasHorizontalOverflow,
+          scrollWidth: rep.scrollWidth,
+          scrollHeight: rep.scrollHeight,
+          issueCount: issueSum,
+          counts: rep.counts,
+          issues: rep.issues,
+        });
+      }
+      return {
+        workspaceId: grid.workspaceId,
+        mode: 'grid',
+        url: grid.origin + grid.currentPage,
+        currentPage: grid.currentPage,
+        totalViewports: grid.entries.length,
+        auditedViewports: auditedCount,
+        blockedViewports: blockedCount,
+        totalIssues,
+        cleanViewports,
+        failingViewports,
+        viewports: viewportsReport,
+      };
+    };
+
+    const renderToolbarControls = grid => {
+      if (!grid.pagesGroup || !grid.widthsGroup) return;
+      grid.pagesGroup.textContent = '';
+      const pLbl = document.createElement('b');
+      pLbl.textContent = 'Page';
+      grid.pagesGroup.appendChild(pLbl);
+      for (const p of grid.pages) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'mrw-btn' + (p === grid.currentPage ? ' on' : '');
+        b.textContent = p;
+        b.addEventListener('click', () => {
+          grid.currentPage = p;
+          renderToolbarControls(grid);
+          renderGridFrames(grid);
+          waitGridFrames(grid, grid.waitMs).then(() => runGridAudit(grid));
+        });
+        grid.pagesGroup.appendChild(b);
+      }
+      grid.widthsGroup.textContent = '';
+      const wLbl = document.createElement('b');
+      wLbl.textContent = 'Viewports';
+      grid.widthsGroup.appendChild(wLbl);
+      for (const vp of grid.viewports) {
+        const k = vpKey(vp);
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'mrw-btn' + (!grid.disabledKeys.has(k) ? ' on' : '');
+        b.textContent = `${vp.name} (${vp.width})`;
+        b.addEventListener('click', () => {
+          if (grid.disabledKeys.has(k)) grid.disabledKeys.delete(k);
+          else if (grid.viewports.length - grid.disabledKeys.size > 1) grid.disabledKeys.add(k);
+          renderToolbarControls(grid);
+          renderGridFrames(grid);
+          waitGridFrames(grid, grid.waitMs).then(() => runGridAudit(grid));
+        });
+        grid.widthsGroup.appendChild(b);
+      }
+    };
+
+    const unmountGrid = () => {
+      const existing = globalThis.__maxResponsiveGrid;
+      if (existing?.resizeHandler) {
+        try { window.removeEventListener('resize', existing.resizeHandler); } catch {}
+      }
+      if (existing?._syncTimer) clearTimeout(existing._syncTimer);
+      const prevRoot = document.getElementById('max-rw-root');
+      if (prevRoot) prevRoot.remove();
+      document.documentElement?.classList?.remove('max-rw-active');
+      if (existing && 'originalTitle' in existing) {
+        try { document.title = existing.originalTitle; } catch {}
+      }
+      delete globalThis.__maxResponsiveGrid;
+    };
+
+    if (operation === 'responsive_grid_close') {
+      unmountGrid();
+      return { closed: true };
+    }
+
+    if (operation === 'responsive_grid_mount') {
+      unmountGrid();
+      const pagesRaw = Array.isArray(a.pages) && a.pages.length ? a.pages : [location.pathname + location.search];
+      const pages = Array.from(new Set(pagesRaw.map(resolveSameOriginUrl)));
+      const viewports = Array.isArray(a.viewports) && a.viewports.length
+        ? a.viewports
+        : [{ name: 'Mobile', width: 375, height: 812, mobile: true }, { name: 'Tablet', width: 768, height: 1024, mobile: false }, { name: 'Desktop', width: 1440, height: 900, mobile: false }];
+      const grid = {
+        workspaceId: a.workspaceId || 'rw-1',
+        origin: location.origin,
+        originalHref: location.href,
+        originalTitle: document.title,
+        pages,
+        currentPage: pages[0],
+        viewports,
+        disabledKeys: new Set(),
+        fit: ['page', 'width', 'height'].includes(a.fit) ? a.fit : 'page',
+        scale: typeof a.scale === 'number' && a.scale > 0 ? a.scale : 0,
+        syncScroll: a.syncScroll !== false,
+        waitMs: a.waitMs ?? 500,
+        loadTimeoutMs: a.loadTimeoutMs ?? 10000,
+        entries: [],
+        blockedByFramePolicy: false,
+      };
+      globalThis.__maxResponsiveGrid = grid;
+
+      const root = document.createElement('div');
+      root.id = 'max-rw-root';
+      root.setAttribute('data-max-browser-overlay', '1');
+
+      const bar = document.createElement('div');
+      bar.className = 'mrw-bar';
+
+      const brand = document.createElement('span');
+      brand.className = 'mrw-brand';
+      brand.textContent = `Max Responsive · ${location.host}`;
+
+      const pagesGroup = document.createElement('div');
+      pagesGroup.className = 'mrw-group';
+      const widthsGroup = document.createElement('div');
+      widthsGroup.className = 'mrw-group';
+
+      const scaleGroup = document.createElement('div');
+      scaleGroup.className = 'mrw-group';
+      const scaleLabel = document.createElement('b');
+      scaleLabel.textContent = 'Scale';
+      const scaleInput = document.createElement('input');
+      scaleInput.type = 'range';
+      scaleInput.min = '0';
+      scaleInput.max = '100';
+      scaleInput.value = String(grid.scale > 0 ? Math.round(grid.scale * 100) : 0);
+      const scaleVal = document.createElement('span');
+      scaleVal.className = 'mrw-scale-val';
+      const fitBtn = document.createElement('button');
+      fitBtn.type = 'button';
+      fitBtn.className = 'mrw-btn';
+      scaleGroup.append(scaleLabel, scaleInput, scaleVal, fitBtn);
+
+      const urlGroup = document.createElement('div');
+      urlGroup.className = 'mrw-group';
+      const pathInput = document.createElement('input');
+      pathInput.type = 'text';
+      pathInput.className = 'mrw-input';
+      pathInput.placeholder = '/path';
+      pathInput.size = 14;
+      const goBtn = document.createElement('button');
+      goBtn.type = 'button';
+      goBtn.className = 'mrw-btn';
+      goBtn.textContent = 'Go';
+      const widthInput = document.createElement('input');
+      widthInput.type = 'number';
+      widthInput.className = 'mrw-input';
+      widthInput.placeholder = '+ px';
+      widthInput.min = '280';
+      widthInput.max = '3840';
+      widthInput.style.width = '72px';
+      const addWidthBtn = document.createElement('button');
+      addWidthBtn.type = 'button';
+      addWidthBtn.className = 'mrw-btn';
+      addWidthBtn.textContent = '+';
+      urlGroup.append(pathInput, goBtn, widthInput, addWidthBtn);
+
+      const syncBtn = document.createElement('button');
+      syncBtn.type = 'button';
+      syncBtn.className = 'mrw-btn' + (grid.syncScroll ? ' on' : '');
+      syncBtn.textContent = 'Sync scroll';
+
+      const auditBtn = document.createElement('button');
+      auditBtn.type = 'button';
+      auditBtn.className = 'mrw-btn';
+      auditBtn.textContent = 'Audit';
+
+      const reloadBtn = document.createElement('button');
+      reloadBtn.type = 'button';
+      reloadBtn.className = 'mrw-btn';
+      reloadBtn.textContent = 'Reload';
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'mrw-btn';
+      closeBtn.textContent = 'Close';
+
+      bar.append(brand, pagesGroup, widthsGroup, scaleGroup, urlGroup, syncBtn, auditBtn, reloadBtn, closeBtn);
+
+      const wrap = document.createElement('div');
+      wrap.className = 'mrw-wrap';
+      root.append(bar, wrap);
+
+      grid.root = root;
+      grid.bar = bar;
+      grid.wrap = wrap;
+      grid.pagesGroup = pagesGroup;
+      grid.widthsGroup = widthsGroup;
+      grid.scaleInput = scaleInput;
+      grid.scaleValEl = scaleVal;
+      grid.fitBtn = fitBtn;
+
+      scaleInput.addEventListener('input', e => {
+        const pct = Number(e.target.value);
+        grid.scale = pct > 0 ? pct / 100 : 0;
+        renderGridFrames(grid);
+        waitGridFrames(grid, 150).catch(() => {});
+      });
+      fitBtn.addEventListener('click', () => {
+        const order = ['page', 'width', 'height'];
+        grid.fit = order[(order.indexOf(grid.fit) + 1) % order.length];
+        grid.scale = 0;
+        scaleInput.value = '0';
+        renderGridFrames(grid);
+        waitGridFrames(grid, 150).catch(() => {});
+      });
+      syncBtn.addEventListener('click', () => {
+        grid.syncScroll = !grid.syncScroll;
+        syncBtn.className = 'mrw-btn' + (grid.syncScroll ? ' on' : '');
+      });
+      auditBtn.addEventListener('click', () => runGridAudit(grid));
+      reloadBtn.addEventListener('click', () => {
+        renderGridFrames(grid);
+        waitGridFrames(grid, grid.waitMs).then(() => runGridAudit(grid)).catch(() => {});
+      });
+      closeBtn.addEventListener('click', unmountGrid);
+      goBtn.addEventListener('click', () => {
+        const nextP = pathInput.value.trim();
+        if (!nextP) return;
+        try {
+          const normP = resolveSameOriginUrl(nextP);
+          if (!grid.pages.includes(normP)) grid.pages.push(normP);
+          grid.currentPage = normP;
+          pathInput.value = '';
+          renderToolbarControls(grid);
+          renderGridFrames(grid);
+          waitGridFrames(grid, grid.waitMs).then(() => runGridAudit(grid)).catch(() => {});
+        } catch {}
+      });
+      addWidthBtn.addEventListener('click', () => {
+        const w = Math.round(Number(widthInput.value));
+        if (!Number.isFinite(w) || w < 280 || w > 3840) return;
+        const vp = { name: `${w}px`, width: w, height: w <= 480 ? 812 : 900, mobile: w < 600 };
+        if (!grid.viewports.some(v => v.width === vp.width && v.height === vp.height)) {
+          grid.viewports.push(vp);
+        }
+        grid.disabledKeys.delete(vpKey(vp));
+        widthInput.value = '';
+        renderToolbarControls(grid);
+        renderGridFrames(grid);
+        waitGridFrames(grid, grid.waitMs).then(() => runGridAudit(grid)).catch(() => {});
+      });
+
+      grid.resizeHandler = () => {
+        if (grid.scale === 0) {
+          const barH = grid.bar?.offsetHeight || 48;
+          const availW = Math.max(320, window.innerWidth - 28);
+          const availH = Math.max(300, window.innerHeight - barH - 28);
+          const rows = grid.currentRows?.length ? grid.currentRows : [grid.entries.map(e => e.vp)];
+          const k = grid.fit === 'height'
+            ? Math.max(0.12, Math.min(1, Math.floor(((availH - 26) / Math.max(1, Math.max(...rows.flat().map(v => v.height)))) * 1000) / 1000))
+            : computeScaleForRows(rows, availW, availH).k;
+          grid.currentScale = k;
+          for (const e of grid.entries) {
+            e.box.style.width = `${Math.max(40, Math.round(e.vp.width * k))}px`;
+            e.box.style.height = `${Math.max(40, Math.round(e.vp.height * k))}px`;
+            e.iframe.style.transform = `scale(${k})`;
+          }
+          if (grid.scaleValEl) grid.scaleValEl.textContent = `auto ${Math.round(k * 100)}%`;
+        }
+      };
+      window.addEventListener('resize', grid.resizeHandler);
+
+      document.documentElement?.classList?.add('max-rw-active');
+      (document.body || document.documentElement).appendChild(root);
+      try { document.title = `Responsive · ${location.host}`; } catch {}
+
+      renderToolbarControls(grid);
+      renderGridFrames(grid);
+      const loaded = await waitGridFrames(grid, grid.waitMs, grid.loadTimeoutMs);
+      return {
+        mounted: true,
+        workspaceId: grid.workspaceId,
+        origin: grid.origin,
+        currentPage: grid.currentPage,
+        pages: grid.pages,
+        fit: grid.fit,
+        rows: grid.currentRows?.length || 1,
+        scale: Number((grid.currentScale || 1).toFixed(3)),
+        syncScroll: grid.syncScroll,
+        ...loaded,
+      };
+    }
+
+    const grid = globalThis.__maxResponsiveGrid;
+    if (!grid) throw Error('No responsive grid is mounted on this tab; call responsive_workspace open first');
+
+    if (operation === 'responsive_grid_audit') {
+      return runGridAudit(grid, a.maxIssues ?? 25);
+    }
+
+    if (operation === 'responsive_grid_navigate') {
+      const nextP = resolveSameOriginUrl(a.path || a.url);
+      if (!grid.pages.includes(nextP)) grid.pages.push(nextP);
+      grid.currentPage = nextP;
+      renderToolbarControls(grid);
+      renderGridFrames(grid);
+      const loaded = await waitGridFrames(grid, a.waitMs ?? grid.waitMs, a.loadTimeoutMs ?? grid.loadTimeoutMs);
+      return {
+        workspaceId: grid.workspaceId,
+        currentPage: grid.currentPage,
+        url: grid.origin + grid.currentPage,
+        pages: grid.pages,
+        ...loaded,
+      };
+    }
+
+    if (operation === 'responsive_grid_scroll') {
+      const positions = [];
+      const prevSync = grid.syncScroll;
+      grid.syncScroll = false;
+      try {
+        for (const entry of grid.entries) {
+          const acc = getFrameAccess(entry);
+          if (acc.blocked) {
+            positions.push({ name: entry.vp.name, width: entry.vp.width, blocked: true });
+            continue;
+          }
+          const de = acc.doc.documentElement;
+          const maxScrollY = Math.max(0, (de?.scrollHeight || 0) - (acc.win?.innerHeight || entry.vp.height));
+          let targetY = 0;
+          if (typeof a.percent === 'number') {
+            targetY = Math.round(maxScrollY * Math.max(0, Math.min(100, a.percent)) / 100);
+          } else if (typeof a.y === 'number') {
+            targetY = Math.max(0, Math.min(maxScrollY, Math.round(a.y)));
+          }
+          if (acc.win.scrollTo) {
+            try { acc.win.scrollTo({ left: 0, top: targetY, behavior: 'instant' }); }
+            catch { acc.win.scrollTo(0, targetY); }
+          }
+          positions.push({
+            name: entry.vp.name,
+            width: entry.vp.width,
+            scrollY: Math.round(acc.win.scrollY ?? targetY),
+            maxScrollY,
+          });
+        }
+        await tick(80);
+      } finally {
+        grid.syncScroll = prevSync;
+      }
+      return { workspaceId: grid.workspaceId, scrolled: true, positions };
+    }
+
+    if (operation === 'responsive_grid_update') {
+      let needReload = false;
+      if (Array.isArray(a.viewports) && a.viewports.length) {
+        grid.viewports = a.viewports;
+        grid.disabledKeys.clear();
+        needReload = true;
+      }
+      if (['page', 'width', 'height'].includes(a.fit)) {
+        grid.fit = a.fit;
+        needReload = true;
+      }
+      if (typeof a.scale === 'number') {
+        grid.scale = a.scale > 0 ? a.scale : 0;
+        if (grid.scaleInput) grid.scaleInput.value = String(grid.scale > 0 ? Math.round(grid.scale * 100) : 0);
+        needReload = true;
+      }
+      if (typeof a.syncScroll === 'boolean') grid.syncScroll = a.syncScroll;
+      if (typeof a.waitMs === 'number') grid.waitMs = a.waitMs;
+      renderToolbarControls(grid);
+      let loaded = null;
+      if (needReload) {
+        renderGridFrames(grid);
+        loaded = await waitGridFrames(grid, grid.waitMs, grid.loadTimeoutMs);
+      }
+      return {
+        updated: true,
+        workspaceId: grid.workspaceId,
+        fit: grid.fit,
+        rows: grid.currentRows?.length || 1,
+        scale: Number((grid.currentScale || 1).toFixed(3)),
+        syncScroll: grid.syncScroll,
+        viewports: grid.viewports.map(v => ({ name: v.name, width: v.width, height: v.height, mobile: !!v.mobile })),
+        ...(loaded || {}),
+      };
+    }
+  }
   if (operation === 'scroll' && !a.selector && !a.ref && a.text === undefined && !a.role && a.name === undefined) {
     const before = { x: scrollX, y: scrollY };
     window.scrollBy({ left: a.x || 0, top: a.y || 0, behavior: 'instant' });
@@ -1866,7 +2717,14 @@ async function pageOperation(operation, a = {}) {
       if (a.strict === true || (actual === prevValue && a.value !== prevValue)) {
         throw Error('Value verification failed: page rejected or changed the value');
       }
-      return { verified: true, formatted: true, requestedValue: a.value, actualValue: actual, element: describe(el) };
+      const sensitive = isSensitive(el);
+      return {
+        verified: true,
+        formatted: true,
+        requestedValue: sensitive ? '[redacted]' : a.value,
+        actualValue: sensitive ? '[redacted]' : actual,
+        element: describe(el),
+      };
     }
     return { verified: true, element: describe(el) };
   }
@@ -1906,5 +2764,5 @@ async function pageOperation(operation, a = {}) {
 }
 if (typeof document !== 'undefined') {
   globalThis.__maxBrowserPageOp = pageOperation;
-  globalThis.__maxBrowserDomVersion = '3.0.0';
+  globalThis.__maxBrowserDomVersion = '3.0.3';
 }
