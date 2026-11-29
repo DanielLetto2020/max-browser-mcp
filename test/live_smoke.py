@@ -30,7 +30,7 @@ def expect_error(name, args, text):
 
 
 try:
-    assert call('browser_status', {})['version'] == '3.0.0', 'Reload the latest extension first'
+    assert call('browser_status', {})['version'] == '3.0.3', 'Reload the latest extension first'
     tab = call('tabs_create', {'url': 'http://127.0.0.1:8769/fixture.html'})['id']
     created.append(tab)
     call('wait_page', {'tabId': tab, 'state': 'load'})

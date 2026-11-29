@@ -572,7 +572,7 @@ if (chrome.runtime?.onMessage?.addListener) {
         typeof runtimeConfigReady !== 'undefined' ? runtimeConfigReady : Promise.resolve(),
       ]).then(() => {
         sendResponse({
-          version: chrome.runtime?.getManifest?.()?.version || '3.0.0',
+          version: chrome.runtime?.getManifest?.()?.version || '3.0.3',
           connected: !!port,
           lastConnectionError: connectionError || null,
           safetyConfig: { ...safetyConfig },

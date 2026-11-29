@@ -4,7 +4,7 @@
 
 **English** | [Русский](README.ru.md)
 
-[![Version](https://img.shields.io/badge/version-v3.0.0-6366f1?style=flat-square)](https://github.com/DanielLetto2020/max-browser-mcp/releases)
+[![Version](https://img.shields.io/badge/version-v3.0.3-6366f1?style=flat-square)](https://github.com/DanielLetto2020/max-browser-mcp/releases)
 [![Live Landing](https://img.shields.io/badge/landing-GitHub%20Pages-0ea5e9?style=flat-square)](https://danielletto2020.github.io/max-browser-mcp/)
 [![License: MIT-0](https://img.shields.io/badge/license-MIT--0-10b981?style=flat-square)](LICENSE)
 [![MCP Tools](https://img.shields.io/badge/MCP%20Tools-84-0ea5e9?style=flat-square)](#complete-tool-groups-84-tools)

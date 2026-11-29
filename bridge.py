@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 BASE=Path(__file__).resolve().parent
 SOCKET=str(BASE/'run'/'browser.sock')
-VERSION='3.0.0'
+VERSION='3.0.3'
 CLIENT_ID=uuid.uuid4().hex[:12]
 
 SENSITIVE_UPLOAD_EXACT_PREFIXES=('/etc/shadow','/etc/passwd','/etc/gshadow','/proc/','/sys/')

@@ -7,7 +7,7 @@ function setup(initial){
  const tabs=initial.map(t=>({...t,windowId:t.windowId??1,pinned:t.pinned??false}));
  const calls=[];const listeners={};
  const listener=name=>({addListener(fn){(listeners[name]??=[]).push(fn);},removeListener(fn){const arr=listeners[name];if(arr){const i=arr.indexOf(fn);if(i>=0)arr.splice(i,1);}}});
- const chrome={runtime:{getManifest(){return {version:'3.0.0'};},connectNative(){throw Error('offline');},onStartup:listener('startup'),onInstalled:listener('installed')},action:{onClicked:listener('clicked'),async setBadgeText(){}},
+ const chrome={runtime:{getManifest(){return {version:'3.0.3'};},connectNative(){throw Error('offline');},onStartup:listener('startup'),onInstalled:listener('installed')},action:{onClicked:listener('clicked'),async setBadgeText(){}},
  alarms:{create(){},onAlarm:listener('alarm')},storage:{session:{async get(){return {};},async set(){}},local:{async get(){return {};},async set(){}}},permissions:{async getAll(){return {permissions:['bookmarks','history']};}},
  cookies:{async getAll(q){calls.push(['cookies',q]);return [{name:'sid',value:'secret',domain:'.example.com',path:'/',secure:true,httpOnly:true,sameSite:'lax'}];},async set(d){calls.push(['cookiesSet',d]);return d;},async remove(d){calls.push(['cookiesDelete',d]);return d;}},
  bookmarks:{async search(q){return [{id:'b1',title:'API Docs',url:'https://docs.example.com?token=sec',dateAdded:100}];}},
@@ -447,7 +447,7 @@ test('route_mock passes specific URL patterns to Fetch.enable and merges emulate
  assert.ok(s.calls.some(([n,p])=>n==='Emulation.setLocaleOverride'&&p.locale==='ru-RU'));
  assert.ok(s.calls.some(([n,p])=>n==='Emulation.setTimezoneOverride'&&p.timezoneId==='Europe/Moscow'));
  const status=await s.execute('browser_status',{});
- assert.equal(status.version,'3.0.0');
+ assert.equal(status.version,'3.0.3');
 });
 
 test('downloads_list queries once and postResponseChunked splits oversized payloads',async()=>{

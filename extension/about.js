@@ -159,7 +159,7 @@ const diag = await diagnostics_get({ summaryOnly: true });`,
     { name: 'download_wait', cat: 'storage', title: 'Дождаться завершения загрузки', desc: 'Ждёт, пока файл полностью скачается на диск или сообщит об ошибке.' },
 
     // Control, Config, JS & Recorder (6)
-    { name: 'browser_status', cat: 'control', core: true, title: 'Статус расширения и разрешений', desc: 'Показывает версию (v3.0.0), связь с сокетом, настройки безопасности и активные вкладки.' },
+    { name: 'browser_status', cat: 'control', core: true, title: 'Статус расширения и разрешений', desc: 'Показывает версию (v3.0.3), связь с сокетом, настройки безопасности и активные вкладки.' },
     { name: 'browser_config', cat: 'control', core: true, v3: true, title: 'Настройки скорости и токенов', desc: 'Управляет режимом speedMode (visual/fast/instant), compactResponses, пресетами фото и idle-lease.' },
     { name: 'extension_reload', cat: 'control', title: 'Самоперезагрузка расширения', desc: 'Перезапускает расширение в Chrome и ждёт авто-переподключения без ручных кликов.' },
     { name: 'safety_config', cat: 'control', title: 'Проверить политику безопасности', desc: 'Возвращает текущие флаги паузы, режима Read-Only и списки разрешённых/запрещённых доменов.' },
@@ -338,7 +338,7 @@ const diag = await diagnostics_get({ summaryOnly: true });`,
         return;
       }
       liveConn.textContent = st.connected ? 'Подключено ✓' : 'Ожидание подключения';
-      liveVer.textContent = 'v' + (st.version || '3.0.0');
+      liveVer.textContent = 'v' + (st.version || '3.0.3');
       const tabs = (st.controlledTabs || []).length;
       const diag = (st.diagnostics || []).filter(d => d.attached).length;
       liveSess.textContent = `${tabs} вкл. · ${diag} диагн.`;
