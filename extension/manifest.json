@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Max Browser",
   "version": "3.0.0",
-  "description": "Local MCP browser automation bridge for Chrome (83 tools)",
+  "description": "Local MCP browser automation bridge for Chrome (84 tools)",
   "permissions": [
     "nativeMessaging",
     "tabs",

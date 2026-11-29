@@ -7,12 +7,12 @@
 [![Версия](https://img.shields.io/badge/version-v3.0.0-6366f1?style=flat-square)](https://github.com/DanielLetto2020/max-browser-mcp/releases)
 [![Лендинг](https://img.shields.io/badge/landing-GitHub%20Pages-0ea5e9?style=flat-square)](https://danielletto2020.github.io/max-browser-mcp/)
 [![Лицензия: MIT-0](https://img.shields.io/badge/license-MIT--0-10b981?style=flat-square)](LICENSE)
-[![Инструментов MCP](https://img.shields.io/badge/MCP%20Tools-83-0ea5e9?style=flat-square)](#полный-каталог-инструментов-83-тулзы)
+[![Инструментов MCP](https://img.shields.io/badge/MCP%20Tools-84-0ea5e9?style=flat-square)](#полный-каталог-инструментов-84-тулзы)
 [![Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-f59e0b?style=flat-square)](extension/manifest.json)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square)](bridge.py)
 
 **Локальное расширение Chrome MV3 + Native Messaging хост + STDIO MCP-сервер.**  
-Подключите **любого ИИ-агента и любую модель** к вашему живому браузеру Chrome: **83 инструмента**, **экономия более 50% токенов на схемах**, **ускоренная логика управления в один IPC** и **полная автономность без облака**.  
+Подключите **любого ИИ-агента и любую модель** к вашему живому браузеру Chrome: **84 инструмента**, **экономия более 50% токенов на схемах**, **ускоренная логика управления в один IPC** и **полная автономность без облака**.  
 Интерактивный лендинг: **[danielletto2020.github.io/max-browser-mcp](https://danielletto2020.github.io/max-browser-mcp/)**
 
 </div>
@@ -39,7 +39,7 @@ flowchart LR
     Agent["ИИ-клиент / CLI (STDIO MCP JSON-RPC)"] <--> Bridge["bridge.py (STDIO-сервер + профили схем + локальный File I/O)"]
     Bridge <--> Socket["Локальный Unix-сокет (run/browser.sock, 0600)"]
     Socket <--> Native["Chrome Native Messaging Host (native-host -> bridge.py --native)"]
-    Native <--> Ext["MV3 Service Worker (background.js, advanced.js, features.js, v3.js)"]
+    Native <--> Ext["MV3 Service Worker (background.js, advanced.js, features.js, v3.js, responsive.js)"]
     Ext <--> FastDOM["Постоянный fast-dom.js + dom.js (document_start, все фреймы)"]
     Ext <--> CDP["chrome.debugger (CDP) и Chrome Extension APIs"]
 ```
@@ -48,7 +48,7 @@ flowchart LR
 
 | Механизм | Что даёт на практике |
 | :--- | :--- |
-| **Профили инструментов (`--profile`)** | Профиль `core` отдаёт в `tools/list` **24 базовых инструмента** (~60% экономии токенов на схемах), `qa` — **44 инструмента**, `full` — все **83 инструмента**. При этом через `tools/call` в любом профиле остаются доступны все 83 тулзы. |
+| **Профили инструментов (`--profile`)** | Профиль `core` отдаёт в `tools/list` **24 базовых инструмента** (~60% экономии токенов на схемах), `qa` — **45 инструментов**, `full` — все **84 инструмента**. При этом через `tools/call` в любом профиле остаются доступны все 84 тулзы. |
 | **Компактные ответы (`compact`)** | Флаг `compact: true` на действиях или глобальный режим `compactResponses` в `browser_config` убирает лишние служебные поля из ответа. |
 | **Один шаг вместо двух (`afterSnapshot`)** | Параметр `afterSnapshot: "diff" | "interactive" | "tree"` сразу возвращает обновлённое состояние страницы в ответе `click`, `fill`, `fill_form`, `select_option`, `set_checked`, `press_key`, `navigate`, `reload`, `history` и `batch`. |
 | **Точечное чтение DOM и текста** | `page_snapshot` поддерживает `viewportOnly`, `skipLandmarks`, `compactLists` и короткие `ref`-ссылки (`abc-1`); `get_page_text` поддерживает фильтрацию `grep`/`around`; `diagnostics_get` — `summaryOnly`. |
@@ -63,10 +63,22 @@ flowchart LR
 - **Переиспользование CDP-сессии**: отладчик не переподключается на каждый клик, экономя сотни миллисекунд.
 - **Пакетные формы и запросы**: `fill_form` заполняет всю форму одним вызовом; `page_fetch` выполняет запросы в контексте авторизованной страницы.
 
-## Полный каталог инструментов (83 тулзы)
+## Мультиэкранное тестирование адаптива (`responsive_workspace`)
+
+Проверяйте сайт сразу на множестве размеров экрана одновременно в одном стенде вместо переключения по одной ширине:
+
+- **Два режима работы**:
+  - `mode: "grid"` *(по умолчанию)* — раскладывает все выбранные вьюпорты в одной вкладке с **умной 2D-компоновкой по всей высоте/ширине страницы (`fit: "page"`)**, панелью управления (`Fit page / Fit row / Fit height`, зум, переключение страниц, добавление ширины) и синхронным скроллом (`syncScroll: true`).
+  - `mode: "windows"` — открывает настоящие окна Chrome плиткой с точной эмуляцией CDP (`Emulation.setDeviceMetricsOverride`) и склеивает общий контакт-лист в `screenshot`. При `autoFallback: true` включается автоматически, если сайт запрещает фреймы (`X-Frame-Options` / `CSP frame-ancestors`).
+- **Авто-подбор брейкпоинтов или набор от агента**:
+  - `preset: "auto"` читает реальные CSS `@media`-правила сайта (`detect_breakpoints`) и сам формирует оптимальный набор экранов.
+  - Или передавайте любые `viewports`: имена устройств (`mobile-s`, `mobile`, `mobile-l`, `phablet`, `tablet`, `tablet-l`, `laptop`, `desktop`, `wide`), числа ширин, объекты `{ name, width, height, mobile, deviceScaleFactor }` или пресеты (`core`, `mobile`, `tablet_desktop`, `full`).
+- **Полный цикл управления**: `open`, `audit` (включая `allPages: true`), `navigate`, `scroll` (`y` или `percent`), `update`, `screenshot`, `status`, `close`.
+
+## Полный каталог инструментов (84 тулзы)
 
 <details>
-<summary>Развернуть список всех 83 инструментов по 8 категориям</summary>
+<summary>Развернуть список всех 84 инструментов по 8 категориям</summary>
 
 1. **Вкладки, окна и история (15)**  
    `tabs_list`, `tabs_create`, `tabs_move`, `tabs_reorder`, `tabs_activate`, `tabs_update`, `tabs_duplicate`, `tabs_close`, `windows_list`, `wait_tab`, `groups_list`, `tabs_group`, `group_update`, `tabs_ungroup`, `bookmarks_and_history`
@@ -80,8 +92,8 @@ flowchart LR
    `wait_for`, `wait_change`, `wait_network`, `wait_until_js`, `wait`, `batch`
 6. **Скриншоты, визуальный diff и PDF (3)**  
    `screenshot`, `visual_diff`, `print_to_pdf`
-7. **Аудиты и производительность (4)**  
-   `audit_layout`, `audit_responsive`, `accessibility_audit`, `performance_metrics`
+7. **Аудиты и производительность (5)**  
+   `audit_layout`, `audit_responsive`, `responsive_workspace`, `accessibility_audit`, `performance_metrics`
 8. **Сеть, API, сессии, хранилища и файлы (20)**  
    `diagnostics_start`, `diagnostics_get`, `diagnostics_stop`, `network_har_export`, `replay_request`, `page_fetch`, `route_mock`, `route_clear`, `session_state`, `storage_get`, `storage_set`, `cookies_list`, `cookies_set`, `cookies_delete`, `clipboard_read`, `clipboard_write`, `upload_files`, `download_start`, `downloads_list`, `download_wait`
 
@@ -92,14 +104,14 @@ flowchart LR
 Нажмите на иконку **Max Browser** на панели Chrome, чтобы открыть **Popup-панель управления**:
 - статус подключения, текущая версия и список открытых вкладок;
 - быстрые переключатели **Speed Mode**, **Compact Responses**, **Safety Mode** и **Action Recorder**;
-- кнопка **«О расширении»**, открывающая встроенную страницу `about.html` с интерактивным каталогом всех 83 инструментов, разбором экономии токенов и проверкой состояния моста понятным языком.
+- кнопка **«О расширении»**, открывающая встроенную страницу `about.html` с интерактивным каталогом всех 84 инструментов, разбором экономии токенов и проверкой состояния моста понятным языком.
 
 ## Безопасность и приватность
 
 - **Только локальный обмен**: взаимодействие идёт строго через Native Messaging и Unix-сокет (`run/browser.sock`) с правами `0600`. Никакой телеметрии и облачных серверов.
 - **Автоматическая редакция секретов**: пароли, скрытые/платёжные поля, заголовки авторизации, токены в URL и секретные ключи в JSON маскируются в снимках, сетевых логах, HAR и записях рекордера.
-- **Защита чувствительных путей**: файловые операции (`upload_files`, `session_state`, `network_har_export`, `visual_diff`, `screenshot`, `print_to_pdf`) блокируют системные файлы и директории ключей (`/etc/shadow`, `/etc/passwd`, `/.ssh/`, `/.aws/`, `/.gnupg/`, профили браузеров и т.п.).
-- **Политики безопасности (`safety_config`)**: режимы `readonly`, `safe`, `full`, контроль исполнения JS и белые/чёрные списки доменов.
+- **Защита чувствительных путей**: файловые операции (`upload_files`, `session_state`, `network_har_export`, `visual_diff`, `screenshot`, `print_to_pdf`, `responsive_workspace`) блокируют системные файлы и директории ключей (`/etc/shadow`, `/etc/passwd`, `/.ssh/`, `/.aws/`, `/.gnupg/`, профили браузеров и т.п.).
+- **Политики безопасности (`safety_config`)**: проверка экстренной паузы (`paused`), режима «только чтение» (`readOnly`) и белых/чёрных списков доменов (`allowedDomains` / `blockedDomains`).
 - **Поле `"key"` в `extension/manifest.json`**: это стандартный **публичный RSA-ключ Chrome**, необходимый только для сохранения постоянного ID распакованного расширения (`pokochlnfaddpcmnlilacfhfdhfplndi`) в конфигурации `NativeMessagingHosts`. Это **не** секрет и не приватный ключ.
 
 ## Быстрый старт
@@ -122,7 +134,7 @@ cd max-browser-mcp
 
 ### 3. Подключение MCP-сервера в ИИ-клиенте
 
-Полный набор (все 83 инструмента):
+Полный набор (все 84 инструмента):
 
 ```json
 {
@@ -134,7 +146,7 @@ cd max-browser-mcp
 }
 ```
 
-Экономный профиль `core` (24 схемы в `tools/list`, все 83 остаются доступны к вызову):
+Экономный профиль `core` (24 схемы в `tools/list`, все 84 остаются доступны к вызову):
 
 ```json
 {

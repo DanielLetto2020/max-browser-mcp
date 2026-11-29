@@ -37,21 +37,24 @@ const cards = await extract_structured({
       ],
     },
     audit: {
-      prompt: '«Проверь, не поехала ли вёрстка на телефоне, читается ли контраст текста и не было ли ошибок API 500».',
-      code: `// Комплексная проверка за пару вызовов
-const layout = await audit_responsive({ widths: [375, 768, 1280] });
-const a11y   = await accessibility_audit({});
-const diag   = await diagnostics_get({ summaryOnly: true });`,
+      prompt: '«Разложи сайт сразу по всем брейкпоинтам, проверь вёрстку, доступность WCAG и ошибки API 500».',
+      code: `// Стенд адаптива по всей странице + авто-подбор брейкпоинтов
+const rw   = await responsive_workspace({
+  action: "open", preset: "auto", fit: "page",
+  autoAudit: true, captureScreenshot: true
+});
+const a11y = await accessibility_audit({});
+const diag = await diagnostics_get({ summaryOnly: true });`,
       stats: [
-        { text: 'Мобила + планшет + десктоп', cls: 'accent' },
-        { text: 'WCAG AA контраст и alt', cls: 'info' },
-        { text: 'Сводка сети без спама', cls: '' },
+        { text: '2D-сетка экранов или окна', cls: 'accent' },
+        { text: 'Авто-детект CSS @media', cls: 'info' },
+        { text: 'WCAG AA + сводка сети', cls: '' },
       ],
     },
   };
 
   const CATEGORIES = [
-    { id: 'all', label: 'Все (83)' },
+    { id: 'all', label: 'Все (84)' },
     { id: 'navigation', label: 'Вкладки и навигация' },
     { id: 'reading', label: 'Чтение и данные' },
     { id: 'actions', label: 'Клики, формы и пакеты' },
@@ -123,9 +126,10 @@ const diag   = await diagnostics_get({ summaryOnly: true });`,
     { name: 'emulate', cat: 'media', title: 'Эмуляция телефона, сети и гео', desc: 'Симулирует мобильный экран, сенсор, тёмную тему, User-Agent, локаль, оффлайн и геолокацию.' },
     { name: 'control_indicator', cat: 'media', title: 'Рамка и курсор агента', desc: 'Включает или скрывает мягкое зелёное свечение и фантомный курсор на вкладке.' },
 
-    // QA & Performance (4)
+    // QA & Performance (5)
     { name: 'audit_layout', cat: 'qa', title: 'Аудит багов вёрстки', desc: 'Ищет горизонтальную прокрутку, битые картинки, обрезанный текст, наезд кнопок и мелкие цели.' },
     { name: 'audit_responsive', cat: 'qa', title: 'Аудит всех ширин экрана', desc: 'Прогоняет audit_layout по списку ширин (375, 768, 1280, 1440) за один вызов и возвращает экран назад.' },
+    { name: 'responsive_workspace', cat: 'qa', v3: true, title: 'Мультиэкранный стенд адаптива', desc: 'Раскладывает сайт сразу на несколько ширин (сетка в одной вкладке или плитка окон Chrome), сам подбирает брейкпоинты по CSS, синхронно скроллит, аудирует и снимает обзорный скриншот.' },
     { name: 'accessibility_audit', cat: 'qa', v3: true, title: 'Аудит доступности (WCAG)', desc: 'Проверяет контрастность текста, пропущенные alt, безымянные кнопки, lang, заголовки и дубли ID.' },
     { name: 'performance_metrics', cat: 'qa', title: 'Скорость сайта и память', desc: 'Собирает TTFB, FCP, LCP, CLS, самые медленные ресурсы, число DOM-узлов и размер JS-кучи.' },
 

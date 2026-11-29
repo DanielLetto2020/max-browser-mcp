@@ -7,12 +7,12 @@
 [![Version](https://img.shields.io/badge/version-v3.0.0-6366f1?style=flat-square)](https://github.com/DanielLetto2020/max-browser-mcp/releases)
 [![Live Landing](https://img.shields.io/badge/landing-GitHub%20Pages-0ea5e9?style=flat-square)](https://danielletto2020.github.io/max-browser-mcp/)
 [![License: MIT-0](https://img.shields.io/badge/license-MIT--0-10b981?style=flat-square)](LICENSE)
-[![MCP Tools](https://img.shields.io/badge/MCP%20Tools-83-0ea5e9?style=flat-square)](#complete-tool-groups-83-tools)
+[![MCP Tools](https://img.shields.io/badge/MCP%20Tools-84-0ea5e9?style=flat-square)](#complete-tool-groups-84-tools)
 [![Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-f59e0b?style=flat-square)](extension/manifest.json)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square)](bridge.py)
 
 **Standalone local Chrome MV3 extension + Native Messaging host + STDIO MCP server.**  
-Connect **any MCP-compatible AI agent and any model** to your live Chrome browser with **83 tools**, **>50% fewer schema tokens**, **single-IPC batch execution**, and **zero cloud dependencies**.  
+Connect **any MCP-compatible AI agent and any model** to your live Chrome browser with **84 tools**, **>50% fewer schema tokens**, **single-IPC batch execution**, and **zero cloud dependencies**.  
 Live showcase: **[danielletto2020.github.io/max-browser-mcp](https://danielletto2020.github.io/max-browser-mcp/)**
 
 </div>
@@ -39,7 +39,7 @@ flowchart LR
     Agent["AI Client / CLI (STDIO MCP JSON-RPC)"] <--> Bridge["bridge.py (STDIO Server + Schema Profiles + File I/O)"]
     Bridge <--> Socket["Local Unix Socket (run/browser.sock, 0600)"]
     Socket <--> Native["Chrome Native Messaging Host (native-host -> bridge.py --native)"]
-    Native <--> Ext["MV3 Service Worker (background.js, advanced.js, features.js, v3.js)"]
+    Native <--> Ext["MV3 Service Worker (background.js, advanced.js, features.js, v3.js, responsive.js)"]
     Ext <--> FastDOM["Persistent fast-dom.js + dom.js (document_start, all frames)"]
     Ext <--> CDP["chrome.debugger (CDP) & Chrome Extension APIs"]
 ```
@@ -48,7 +48,7 @@ flowchart LR
 
 | Feature | How It Saves Tokens |
 | :--- | :--- |
-| **Tool Profiles (`--profile`)** | `core` exposes **24 essential tools** (~60% fewer schema tokens in `tools/list`), `qa` exposes **44 tools**, `full` exposes all **83 tools** — while **all 83 tools remain callable** via `tools/call` in any profile. |
+| **Tool Profiles (`--profile`)** | `core` exposes **24 essential tools** (~60% fewer schema tokens in `tools/list`), `qa` exposes **45 tools**, `full` exposes all **84 tools** — while **all 84 tools remain callable** via `tools/call` in any profile. |
 | **Compact Action Responses** | Pass `compact: true` or toggle global `compactResponses` via `browser_config` to trim redundant metadata from action replies. |
 | **Single-Turn `afterSnapshot`** | Attach `afterSnapshot: "diff" | "interactive" | "tree"` directly to `click`, `fill`, `fill_form`, `select_option`, `set_checked`, `press_key`, `navigate`, `reload`, `history`, or `batch`. |
 | **Focused DOM Reads** | `page_snapshot` supports `viewportOnly`, `skipLandmarks`, `compactLists`, and short `ref` handles (`abc-1`); `get_page_text` supports `grep`/`around` regex filtering; `diagnostics_get` supports `summaryOnly`. |
@@ -63,10 +63,22 @@ flowchart LR
 - **Smart Debugger Reuse**: Keeps `chrome.debugger` attached for configurable idle leases instead of re-attaching per action.
 - **Bulk Forms & In-Page Fetch**: `fill_form` populates multiple fields in one call; `page_fetch` runs authenticated `fetch()` inside the page context.
 
-## Complete Tool Groups (83 Tools)
+## Multi-Viewport Responsive Testing (`responsive_workspace`)
+
+Test and visually inspect any site across multiple screen sizes simultaneously in one workspace instead of resizing one viewport at a time:
+
+- **Two Simultaneous Modes**:
+  - `mode: "grid"` *(default)* — renders all chosen viewports inside a single interactive board tab with a **full-page 2D multi-row layout (`fit: "page"`)**, toolbar controls (`Fit page / Fit row / Fit height`, zoom slider, page switcher, custom width adder), and synchronized scrolling (`syncScroll: true`).
+  - `mode: "windows"` — tiles real Chrome windows side-by-side with exact CDP device emulation (`Emulation.setDeviceMetricsOverride`) and stitches a labeled contact sheet on `screenshot`. Automatically activates via `autoFallback: true` if a site blocks framing (`X-Frame-Options` / `CSP frame-ancestors`).
+- **Auto Breakpoints or Agent-Chosen Viewports**:
+  - `preset: "auto"` scans the site's CSS `@media` rules (`detect_breakpoints`) and selects an optimal viewport set automatically.
+  - Or pass any custom combination in `viewports`: device names (`mobile-s`, `mobile`, `mobile-l`, `phablet`, `tablet`, `tablet-l`, `laptop`, `desktop`, `wide`), integer widths, or `{ name, width, height, mobile, deviceScaleFactor }` objects, plus bundles (`core`, `mobile`, `tablet_desktop`, `full`).
+- **One-Call Parallel Audit & Visual Overview**: `open`, `audit` (with optional `allPages: true`), `navigate`, `scroll` (`y` / `percent`), `update`, `screenshot`, `status`, and `close`.
+
+## Complete Tool Groups (84 Tools)
 
 <details>
-<summary>Expand full catalog of all 83 MCP tools across 8 categories</summary>
+<summary>Expand full catalog of all 84 MCP tools across 8 categories</summary>
 
 1. **Tabs, Windows & History (15)**  
    `tabs_list`, `tabs_create`, `tabs_move`, `tabs_reorder`, `tabs_activate`, `tabs_update`, `tabs_duplicate`, `tabs_close`, `windows_list`, `wait_tab`, `groups_list`, `tabs_group`, `group_update`, `tabs_ungroup`, `bookmarks_and_history`
@@ -80,8 +92,8 @@ flowchart LR
    `wait_for`, `wait_change`, `wait_network`, `wait_until_js`, `wait`, `batch`
 6. **Capture, Visual Diff & PDF (3)**  
    `screenshot`, `visual_diff`, `print_to_pdf`
-7. **Audits & Performance (4)**  
-   `audit_layout`, `audit_responsive`, `accessibility_audit`, `performance_metrics`
+7. **Audits & Performance (5)**  
+   `audit_layout`, `audit_responsive`, `responsive_workspace`, `accessibility_audit`, `performance_metrics`
 8. **Network, API, Sessions, Storage & Files (20)**  
    `diagnostics_start`, `diagnostics_get`, `diagnostics_stop`, `network_har_export`, `replay_request`, `page_fetch`, `route_mock`, `route_clear`, `session_state`, `storage_get`, `storage_set`, `cookies_list`, `cookies_set`, `cookies_delete`, `clipboard_read`, `clipboard_write`, `upload_files`, `download_start`, `downloads_list`, `download_wait`
 
@@ -92,14 +104,14 @@ flowchart LR
 Click the **Max Browser** icon in Chrome's toolbar to access the **Popup Control UI**:
 - Live connection status, active tab overview, and version badge
 - Quick toggles for **Speed Mode**, **Compact Responses**, **Safety Mode**, and **Action Recorder**
-- **"About Extension" (`О расширении`)** button that opens `about.html` — a built-in interactive showcase explaining all 83 tools, token-saving strategies, and live bridge diagnostics in plain language.
+- **"About Extension" (`О расширении`)** button that opens `about.html` — a built-in interactive showcase explaining all 84 tools, token-saving strategies, and live bridge diagnostics in plain language.
 
 ## Security & Privacy
 
 - **Private Local Transport**: Communication runs exclusively over Native Messaging and a `0600` user-owned Unix socket (`run/browser.sock`). Zero telemetry, zero external servers.
 - **Secret Redaction**: Passwords, `hidden`/payment fields, auth headers, query tokens, and JSON secret keys are automatically redacted in snapshots, network logs, HAR exports, and recorder traces.
-- **Sensitive Path Protection**: File I/O tools (`upload_files`, `session_state`, `network_har_export`, `visual_diff`, `screenshot`, `print_to_pdf`) block access to sensitive OS/credential locations (`/etc/shadow`, `/etc/passwd`, `/.ssh/`, `/.aws/`, `/.gnupg/`, browser profiles, etc.).
-- **Safety Policies (`safety_config`)**: Enforce `readonly`, `safe`, or `full` execution modes, JS evaluation toggles, and domain allow/deny lists.
+- **Sensitive Path Protection**: File I/O tools (`upload_files`, `session_state`, `network_har_export`, `visual_diff`, `screenshot`, `print_to_pdf`, `responsive_workspace`) block access to sensitive OS/credential locations (`/etc/shadow`, `/etc/passwd`, `/.ssh/`, `/.aws/`, `/.gnupg/`, browser profiles, etc.).
+- **Safety Policies (`safety_config`)**: Inspect and enforce emergency `paused` stop, `readOnly` mode (blocking page mutations), and `blockedDomains` / `allowedDomains` domain allow/deny lists.
 - **Note on `extension/manifest.json` `"key"`**: The `"key"` field in `manifest.json` is a standard **RSA public key** used by Chrome solely to preserve a deterministic unpacked Extension ID (`pokochlnfaddpcmnlilacfhfdhfplndi`) for Native Messaging `allowed_origins`. It is **not** a secret or private key.
 
 ## Quick Start
@@ -122,7 +134,7 @@ cd max-browser-mcp
 
 ### 3. Register MCP Server in Your AI Client
 
-Standard configuration (all 83 tools):
+Standard configuration (all 84 tools):
 
 ```json
 {
@@ -134,7 +146,7 @@ Standard configuration (all 83 tools):
 }
 ```
 
-Token-saving `core` profile (24 schemas in `tools/list`, all 83 still callable):
+Token-saving `core` profile (24 schemas in `tools/list`, all 84 still callable):
 
 ```json
 {

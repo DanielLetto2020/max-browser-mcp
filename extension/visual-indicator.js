@@ -383,6 +383,11 @@
 
   function hideAll() {
     active = false;
+    captured = false;
+    cursorX = null;
+    cursorY = null;
+    currentLabel = null;
+    atRest = true;
     clearTimeout(labelTimer);
     glowEl = null;
     tagEl = null;
@@ -399,7 +404,7 @@
     if (msg.type === 'SHOW_AGENT_INDICATORS') {
       active = true;
       captured = false;
-      if (msg.label !== undefined) currentLabel = msg.label;
+      currentLabel = msg.label !== undefined ? msg.label : (currentLabel ?? '');
       if (msg.rest !== undefined) atRest = !!msg.rest;
       showGlow();
       if (currentLabel !== null) ensureCursorLayer();

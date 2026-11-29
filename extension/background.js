@@ -1,4 +1,4 @@
-importScripts('dom.js', 'advanced.js', 'features.js', 'v3.js');
+importScripts('dom.js', 'advanced.js', 'features.js', 'v3.js', 'responsive.js');
 let port;
 let connectionError='';
 let reconnectDelay=500;
@@ -20,7 +20,7 @@ const SKIP_INDICATOR_TOOLS=new Set([
   'control_indicator','tabs_close','browser_status','screenshot','handle_dialog','wait','cookies_list',
   'extension_reload','safety_config','windows_list','wait_tab','performance_metrics','get_styles','print_to_pdf',
   'browser_config','bookmarks_and_history','extract_structured','accessibility_audit','page_markdown',
-  'network_har_export','_batch_exec'
+  'network_har_export','responsive_workspace','_batch_exec'
 ]);
 
 function clearControlledTab(tabId){
@@ -101,7 +101,9 @@ function connect(){
     current.onDisconnect.addListener(()=>{
       connectionError=chrome.runtime.lastError?.message||'Native host disconnected';
       if(port===current)port=null;
-      chrome.action.setBadgeText({text:'!'}).catch(()=>{});scheduleReconnect();
+      chrome.action.setBadgeText({text:'!'}).catch(()=>{});
+      if(typeof hideAllActiveIndicators==='function')hideAllActiveIndicators().catch(()=>{});
+      scheduleReconnect();
     });
     current.onMessage.addListener(async m=>{
       try{
@@ -136,19 +138,26 @@ function ensureAlarm(){
   }
 }
 ensureAlarm();
-chrome.alarms.onAlarm.addListener(alarm=>{if(alarm.name==='max-browser-reconnect')connect();});
+chrome.alarms.onAlarm.addListener(alarm=>{if(alarm.name==='max-browser-reconnect'){connect();if(typeof sweepIdleIndicators==='function')sweepIdleIndicators().catch(()=>{});}});
 chrome.action.onClicked.addListener(forceReconnect);chrome.runtime.onStartup.addListener(connect);chrome.runtime.onInstalled.addListener(connect);connect();
 
 async function execute(name,a,meta={}){
   const clientId=meta.clientId||'default';
   if(typeof runtimeConfigReady!=='undefined')await runtimeConfigReady;
+  if(name==='_client_disconnect'){
+    if(typeof hideIndicatorsForClient==='function')await hideIndicatorsForClient(clientId);
+    return {disconnected:true,clientId};
+  }
   if(name==='_release_leases'){
     if(typeof releaseDebuggerLeases==='function')await releaseDebuggerLeases(clientId);
     return {released:true};
   }
+  if(typeof touchClientActivity==='function')touchClientActivity(clientId);
   let args=(a.tabId===undefined&&TAB_SCOPED_TOOLS.has(name))?{...a,tabId:await resolveTabId(undefined,clientId,a.tab)}:(a.tab&&a.tabId===undefined?{...a}:a);
   if(typeof checkSafetyPolicy==='function'){
-    await checkSafetyPolicy(name,args.tabId,name==='navigate'?args.url:null);
+    const urlCheckTools=new Set(['navigate','responsive_workspace','tabs_create','download_start','cookies_list','cookies_set','cookies_delete','session_state']);
+    const extraUrl=urlCheckTools.has(name)?(args.url||(args.domain?'https://'+String(args.domain).replace(/^\./,'')+'/':null)):null;
+    await checkSafetyPolicy(name,args.tabId,extraUrl,args.action||null);
   }
   if(typeof resolveMarkTarget==='function'&&args.tabId!==undefined){
     args=resolveMarkTarget(args.tabId,args);
@@ -156,15 +165,16 @@ async function execute(name,a,meta={}){
   const speedMode=typeof runtimeConfig!=='undefined'?runtimeConfig.speedMode:'visual';
   const effectiveMeta=(speedMode==='instant'||speedMode==='fast')&&meta.fast===undefined?{...meta,fast:true}:meta;
   if(speedMode!=='instant'&&args.tabId!==undefined&&!SKIP_INDICATOR_TOOLS.has(name)&&!name.startsWith('diagnostics_')&&!openDialogs?.has?.(args.tabId)){
-    await markControlled(args.tabId,true,false,formatToolLabel(name,args),isRestTool(name));
+    await markControlled(args.tabId,true,false,formatToolLabel(name,args),isRestTool(name),clientId);
   }
-  let result=typeof executeV3==='function'?await executeV3(name,args,effectiveMeta):NOT_HANDLED;
+  let result=typeof executeResponsive==='function'?await executeResponsive(name,args,effectiveMeta):NOT_HANDLED;
+  if(result===NOT_HANDLED&&typeof executeV3==='function')result=await executeV3(name,args,effectiveMeta);
   if(result===NOT_HANDLED&&typeof executeFeatures==='function')result=await executeFeatures(name,args,effectiveMeta);
   if(result===NOT_HANDLED)result=await executeAdvanced(name,args,effectiveMeta);
   let value=result===NOT_HANDLED?await executeLegacy(name,args):result;
   if(name==='tabs_create'||name==='tabs_duplicate'){
     lastControlledTabs.set(clientId,value.id);
-    if(speedMode!=='instant')await markControlled(value.id,true,false,formatToolLabel(name,args),true);
+    if(speedMode!=='instant')await markControlled(value.id,true,false,formatToolLabel(name,args),true,clientId);
   }else if(args.tabId!==undefined&&name!=='control_indicator'&&!name.startsWith('diagnostics_')&&!['tabs_close','browser_status'].includes(name)){
     lastControlledTabs.set(clientId,args.tabId);
   }

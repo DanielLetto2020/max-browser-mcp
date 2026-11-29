@@ -1,12 +1,13 @@
 // v3.0.0 capabilities: token optimization (compact responses, screenshot presets & dedupe,
 // grid overlays), speed optimization (runtimeConfig speedMode, idle leases, server-side batch
-// with DOM fusion, when/optional/repeatUntil/parallel), and 13 new browser tools.
+// with DOM fusion, when/optional/repeatUntil/parallel), and 14 new v3.0 browser tools.
 
 const runtimeConfig = {
   speedMode: 'visual', // 'visual' | 'fast' | 'instant'
   compactResponses: false,
   defaultScreenshotPreset: 'normal', // 'fast' | 'normal' | 'hd'
   idleDebuggerLeaseMs: 0, // 0..30000 ms sliding lease across standalone CDP calls
+  indicatorIdleMs: 60000, // 0..600000 ms auto-hide border & cursor after inactivity
 };
 
 const runtimeConfigReady = (chrome.storage?.local?.get
@@ -30,6 +31,9 @@ async function updateRuntimeConfig(patch = {}) {
   }
   if (typeof patch.idleDebuggerLeaseMs === 'number' && !Number.isNaN(patch.idleDebuggerLeaseMs)) {
     runtimeConfig.idleDebuggerLeaseMs = Math.min(30000, Math.max(0, Math.round(patch.idleDebuggerLeaseMs)));
+  }
+  if (typeof patch.indicatorIdleMs === 'number' && !Number.isNaN(patch.indicatorIdleMs)) {
+    runtimeConfig.indicatorIdleMs = Math.min(600000, Math.max(0, Math.round(patch.indicatorIdleMs)));
   }
   if (chrome.storage?.local?.set) {
     await chrome.storage.local.set({ maxRuntimeConfig: { ...runtimeConfig } }).catch(() => {});
@@ -462,8 +466,13 @@ async function handlePageFetch(a) {
   try {
     targetUrl = new URL(a.url, tab?.url || 'http://localhost/').href;
   } catch {}
-  const host = urlHost(targetUrl);
-  if (host) {
+  const urls = [tab?.url, targetUrl].filter(Boolean);
+  for (const u of urls) {
+    const host = urlHost(u);
+    if (!host) {
+      if (safetyConfig.allowedDomains.length) throw Error('URL without hostname is not in allowedDomains list');
+      continue;
+    }
     if (safetyConfig.blockedDomains.some(d => hostMatchesDomain(host, d))) {
       throw Error(`Domain "${host}" is blocked by Max Browser safety policy`);
     }
@@ -498,13 +507,18 @@ async function handlePageFetch(a) {
   if (/json/i.test(ct) || /^[\s]*[\[{]/.test(cleanText)) {
     try { parsedJson = JSON.parse(cleanText); } catch {}
   }
+  const SECRET_HDR_RX = /^(set-cookie|cookie|authorization|proxy-authorization|x-api-key|x-auth-token|x-csrf-token)$/i;
+  const cleanHeaders = {};
+  for (const [k, v] of Object.entries(raw.headers || {})) {
+    cleanHeaders[k] = SECRET_HDR_RX.test(k) ? '[redacted]' : v;
+  }
   const redactedUrl = redactUrl(raw.url);
   return {
     ok: raw.ok,
     status: raw.status,
     statusText: raw.statusText,
     url: redactedUrl,
-    headers: raw.headers,
+    headers: cleanHeaders,
     truncated: raw.truncated,
     body: cleanText,
     ...(parsedJson !== undefined ? { json: parsedJson } : {}),
@@ -519,7 +533,7 @@ async function executeV3(name, a, meta = {}) {
   }
 
   if (name === 'browser_config') {
-    const hasPatch = ['speedMode', 'compactResponses', 'defaultScreenshotPreset', 'idleDebuggerLeaseMs'].some(k => k in a);
+    const hasPatch = ['speedMode', 'compactResponses', 'defaultScreenshotPreset', 'idleDebuggerLeaseMs', 'indicatorIdleMs'].some(k => k in a);
     return hasPatch ? updateRuntimeConfig(a) : { ...runtimeConfig };
   }
 

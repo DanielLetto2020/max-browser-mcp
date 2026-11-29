@@ -616,3 +616,139 @@ test('v3.0.0 extract_structured, fill_form, scroll_to_text, accessibility_audit,
   const q = await env.op('observe_quiet', { quietMs: 50, timeoutMs: 300 });
   assert.equal(q.settled, true);
 });
+
+test('detect_breakpoints and responsive_grid_mount/audit/scroll/close work on same-origin iframes', async () => {
+  const env = createDomEnv();
+  env.context.location.pathname = '/';
+  env.context.location.search = '';
+  env.context.location.host = 'example.test';
+  env.document.styleSheets = [
+    {
+      media: { mediaText: '' },
+      cssRules: [
+        { type: 4, media: { mediaText: '(max-width: 767px)' }, cssRules: [] },
+        { type: 4, media: { mediaText: '(min-width: 64em)' }, cssRules: [] },
+      ],
+    },
+  ];
+  const bp = await env.op('detect_breakpoints', {});
+  assert.deepEqual(Array.from(bp.detectedBreakpoints), [767, 1024]);
+
+  // Enhance FakeElement with classList + addEventListener + iframe contentDocument stub
+  const proto = env.FakeElement.prototype;
+  Object.defineProperty(proto, 'classList', {
+    get() {
+      const self = this;
+      return {
+        add: (...cls) => {
+          const s = new Set((self._attrs.class || '').split(/\s+/).filter(Boolean));
+          for (const c of cls) s.add(c);
+          self._attrs.class = Array.from(s).join(' ');
+        },
+        remove: (...cls) => {
+          const s = new Set((self._attrs.class || '').split(/\s+/).filter(Boolean));
+          for (const c of cls) s.delete(c);
+          self._attrs.class = Array.from(s).join(' ');
+        },
+      };
+    },
+  });
+  proto.addEventListener = function (ev, fn) {
+    (this._listeners ||= {})[ev] ||= [];
+    this._listeners[ev].push(fn);
+  };
+  proto.append = function (...nodes) {
+    for (const n of nodes) this.appendChild(n);
+  };
+  env.context.window.addEventListener = () => {};
+  env.context.window.removeEventListener = () => {};
+
+  const origCreate = env.document.createElement;
+  env.document.createElement = tag => {
+    const el = origCreate(tag);
+    if (tag.toLowerCase() === 'iframe') {
+      const innerDocEl = new env.FakeElement('html');
+      const innerBody = new env.FakeElement('body');
+      innerDocEl.appendChild(innerBody);
+      const innerWin = {
+        innerWidth: 375,
+        innerHeight: 812,
+        scrollY: 0,
+        getComputedStyle: n => n._style,
+        scrollTo: (_x, y) => { innerWin.scrollY = y; },
+        addEventListener: () => {},
+      };
+      const innerDoc = {
+        documentElement: innerDocEl,
+        body: innerBody,
+        location: { href: 'https://example.test/' },
+        querySelectorAll: sel => innerDocEl.querySelectorAll(sel),
+        fonts: { ready: Promise.resolve() },
+      };
+      Object.defineProperty(el, 'src', {
+        set(val) {
+          el._attrs.src = val;
+          const vpW = Number(el.getAttribute('data-vp-width') || 375);
+          innerWin.innerWidth = vpW;
+          innerDocEl.scrollWidth = vpW === 375 ? 420 : vpW;
+          innerDocEl.scrollHeight = 1600;
+          innerDocEl.clientWidth = vpW;
+          if (vpW === 375) {
+            const wideBox = new env.FakeElement('div', { class: 'wide-card' }, 'Overflow');
+            wideBox._rect = { x: 0, y: 10, width: 420, height: 40, left: 0, top: 10, right: 420, bottom: 50 };
+            innerBody.appendChild(wideBox);
+          }
+          setTimeout(() => {
+            for (const fn of el._listeners?.load || []) fn();
+          }, 5);
+        },
+      });
+      el.contentDocument = innerDoc;
+      el.contentWindow = innerWin;
+    }
+    return el;
+  };
+
+  const mounted = await env.op('responsive_grid_mount', {
+    workspaceId: 'rw-test',
+    viewports: [
+      { name: 'Mobile', width: 375, height: 812, mobile: true },
+      { name: 'Desktop', width: 1440, height: 900, mobile: false },
+    ],
+    waitMs: 10,
+  });
+  assert.equal(mounted.__maxError, undefined);
+  assert.equal(mounted.mounted, true);
+  assert.equal(mounted.blockedByFramePolicy, false);
+
+  const audit = await env.op('responsive_grid_audit', { maxIssues: 10 });
+  assert.equal(audit.totalViewports, 2);
+  assert.deepEqual(Array.from(audit.cleanViewports), ['Desktop']);
+  assert.deepEqual(Array.from(audit.failingViewports), ['Mobile']);
+  assert.equal(audit.viewports[0].hasHorizontalOverflow, true);
+  assert.equal(audit.viewports[0].issues.overflow[0].selector, 'div.wide-card');
+
+  const scr = await env.op('responsive_grid_scroll', { percent: 50 });
+  assert.equal(scr.scrolled, true);
+
+  const cls = await env.op('responsive_grid_close', {});
+  assert.equal(cls.closed, true);
+  assert.equal(env.document.getElementById('max-rw-root'), null);
+
+  // Verify 2D multi-row packing ('page') produces multiple rows & larger scale than single row ('width')
+  env.context.window.innerWidth = 1400;
+  env.context.window.innerHeight = 1000;
+  const fiveVps = [
+    { name: 'Mobile S', width: 320, height: 568, mobile: true },
+    { name: 'Mobile', width: 375, height: 812, mobile: true },
+    { name: 'Tablet', width: 768, height: 1024, mobile: false },
+    { name: 'Laptop', width: 1280, height: 800, mobile: false },
+    { name: 'Desktop', width: 1440, height: 900, mobile: false },
+  ];
+  const mRow = await env.op('responsive_grid_mount', { workspaceId: 'rw-row', viewports: fiveVps, fit: 'width', waitMs: 5 });
+  assert.equal(mRow.rows, 1);
+  const mPage = await env.op('responsive_grid_mount', { workspaceId: 'rw-page', viewports: fiveVps, fit: 'page', waitMs: 5 });
+  assert.ok(mPage.rows >= 2, `expected multi-row layout, got ${mPage.rows}`);
+  assert.ok(mPage.scale > mRow.scale, `expected page scale (${mPage.scale}) > row scale (${mRow.scale})`);
+  await env.op('responsive_grid_close', {});
+});

@@ -852,3 +852,203 @@ test('page_fetch, session_state, replay_request, network_har_export, bookmarks_a
  const vcDiff=await s.execute('visual_diff',{action:'compare',tabId:1,slot:'hero'});
  assert.equal(vcDiff.diffPercent,100);
 });
+
+test('responsive_workspace grid mode auto-detects breakpoints and supports navigate, scroll, update, audit, close',async()=>{
+ const s=setup([{id:1,url:'https://site.test/'}]);
+ let nextTabId=10;
+ const pageCalls=[];
+ s.chrome.tabs.create=async o=>{
+  const t={id:nextTabId++,url:o.url,windowId:1,active:!!o.active,status:'complete'};
+  s.tabs.push(t);
+  return t;
+ };
+ s.chrome.tabs.remove=async id=>{
+  const i=s.tabs.findIndex(t=>t.id===id);
+  if(i>=0)s.tabs.splice(i,1);
+ };
+ s.chrome.tabs.update=async(id,o)=>{
+  const t=s.tabs.find(x=>x.id===id);
+  if(t&&o.url)t.url=o.url;
+  return t;
+ };
+ s.chrome.scripting.insertCSS=async opts=>{pageCalls.push(['insertCSS',opts.target.tabId]);};
+ s.chrome.scripting.executeScript=async opts=>{
+  const [op,a]=opts.args||[];
+  pageCalls.push([op,a]);
+  if(op==='detect_breakpoints')return [{result:{url:'https://site.test/',origin:'https://site.test',detectedBreakpoints:[480,768,1280]}}];
+  if(op==='responsive_grid_mount'){
+   return [{result:{mounted:true,workspaceId:a.workspaceId,origin:'https://site.test',currentPage:'/',pages:a.pages,fit:a.fit,scale:0.4,syncScroll:a.syncScroll,blockedByFramePolicy:false,frames:a.viewports.map(v=>({name:v.name,width:v.width,height:v.height,blocked:false}))}}];
+  }
+  if(op==='responsive_grid_audit'){
+   return [{result:{workspaceId:'rw-1',mode:'grid',totalViewports:5,auditedViewports:5,blockedViewports:0,totalIssues:0,cleanViewports:['Mobile S'],failingViewports:[],viewports:[]}}];
+  }
+  if(op==='responsive_grid_navigate'){
+   return [{result:{workspaceId:'rw-1',currentPage:a.path,url:'https://site.test'+a.path,pages:['/',a.path],blockedByFramePolicy:false,frames:[]}}];
+  }
+  if(op==='responsive_grid_scroll'){
+   return [{result:{workspaceId:'rw-1',scrolled:true,positions:[{name:'Mobile',width:375,scrollY:400,maxScrollY:800}]}}];
+  }
+  if(op==='responsive_grid_update'){
+   return [{result:{updated:true,workspaceId:'rw-1',fit:a.fit||'width',scale:0.5,syncScroll:false,viewports:a.viewports||[]}}];
+  }
+  return [{result:{ok:true}}];
+ };
+
+ const opened=await s.execute('responsive_workspace',{action:'open',url:'https://site.test/',preset:'auto'});
+ assert.equal(opened.opened,true);
+ assert.equal(opened.mode,'grid');
+ assert.equal(opened.selectionMode,'auto');
+ assert.deepEqual(opened.detectedBreakpoints,[480,768,1280]);
+ assert.ok(opened.viewports.some(v=>v.width===320)&&opened.viewports.some(v=>v.width===1280));
+ assert.equal(opened.audit.totalIssues,0);
+ assert.ok(pageCalls.some(c=>c[0]==='insertCSS'));
+
+ const nav=await s.execute('responsive_workspace',{action:'navigate',workspaceId:opened.workspaceId,path:'/catalog'});
+ assert.equal(nav.currentPage,'/catalog');
+
+ const scr=await s.execute('responsive_workspace',{action:'scroll',workspaceId:opened.workspaceId,percent:50});
+ assert.equal(scr.scrolled,true);
+
+ const upd=await s.execute('responsive_workspace',{action:'update',workspaceId:opened.workspaceId,viewports:['mobile','desktop'],syncScroll:false});
+ assert.equal(upd.updated,true);
+ assert.equal(upd.viewports.length,2);
+
+ const st=await s.execute('responsive_workspace',{action:'status'});
+ assert.equal(st.activeCount,1);
+
+ const closed=await s.execute('responsive_workspace',{action:'close',workspaceId:opened.workspaceId});
+ assert.equal(closed.closed,true);
+ assert.equal(s.tabs.length,1);
+});
+
+test('responsive_workspace auto-falls back from blocked grid to tiled windows mode',async()=>{
+ const s=setup([{id:1,url:'https://xfo.test/'}]);
+ let nextTabId=20,nextWinId=100;
+ const winRemoved=[];
+ s.chrome.tabs.create=async o=>{const t={id:nextTabId++,url:o.url,windowId:1,status:'complete'};s.tabs.push(t);return t;};
+ s.chrome.tabs.remove=async id=>{const i=s.tabs.findIndex(t=>t.id===id);if(i>=0)s.tabs.splice(i,1);};
+ s.chrome.windows.getLastFocused=async()=>({id:1,left:0,top:0,width:1920,height:1080});
+ s.chrome.windows.create=async o=>{
+  const wid=nextWinId++;
+  const tab={id:nextTabId++,url:o.url,windowId:wid,status:'complete'};
+  s.tabs.push(tab);
+  s.calls.push(['winCreate',wid,o.width,o.height,o.type]);
+  return {id:wid,tabs:[tab]};
+ };
+ s.chrome.windows.remove=async wid=>{winRemoved.push(wid);};
+ s.chrome.debugger.sendCommand=async(_,cmd,params)=>{s.calls.push([cmd,params]);return {};};
+ s.chrome.scripting.insertCSS=async()=>{};
+ s.chrome.scripting.executeScript=async opts=>{
+  const [op]=opts.args||[];
+  if(op==='responsive_grid_mount')return [{result:{mounted:true,blockedByFramePolicy:true,frames:[]}}];
+  if(op==='audit_layout')return [{result:{url:'https://xfo.test/',viewport:{width:375,height:812},scrollWidth:375,scrollHeight:1200,hasHorizontalOverflow:false,counts:{overflow:0,brokenImages:0,clippedText:0,overlappingInteractive:0,smallTouchTargets:0},issues:{overflow:[],brokenImages:[],clippedText:[],overlappingInteractive:[],smallTouchTargets:[]}}}];
+  if(op==='page_metrics')return [{result:{width:375,height:812,scrollHeight:1200,scrollY:0}}];
+  return [{result:{ok:true}}];
+ };
+
+ const opened=await s.execute('responsive_workspace',{action:'open',url:'https://xfo.test/',viewports:['mobile','desktop'],waitMs:10});
+ assert.equal(opened.mode,'windows');
+ assert.equal(opened.fallbackFrom,'grid');
+ assert.equal(opened.viewports.length,2);
+ assert.equal(opened.audit.totalViewports,2);
+ assert.equal(opened.audit.totalIssues,0);
+ assert.ok(s.calls.some(c=>c[0]==='Emulation.setDeviceMetricsOverride'&&c[1].width===375&&c[1].mobile===true));
+
+ const closed=await s.execute('responsive_workspace',{action:'close',workspaceId:opened.workspaceId});
+ assert.equal(closed.closed,true);
+ assert.equal(winRemoved.length,2);
+});
+
+test('security fixes: safety policy covers readOnly responsive_workspace, read-only blockedDomains, cross-origin path & page_fetch header redaction',async()=>{
+ const s=setup([{id:1,url:'https://allowed.test/app'},{id:2,url:'https://blocked.test/secret'}]);
+ s.chrome.scripting.executeScript=async opts=>{
+  if(typeof opts.func==='function'&&opts.world==='MAIN'){
+   return [{result:{ok:true,status:200,statusText:'OK',url:'https://allowed.test/api',headers:{'content-type':'application/json','set-cookie':'sid=secret123','x-api-key':'topsecret'},text:'{"accessToken":"tok123"}',truncated:false}}];
+  }
+  const [op]=opts.args||[];
+  if(op==='responsive_grid_mount')return [{result:{mounted:true,blockedByFramePolicy:false,frames:[]}}];
+  if(op==='responsive_grid_audit')return [{result:{totalIssues:0,viewports:[]}}];
+  return [{result:{text:'ok'}}];
+ };
+ s.chrome.tabs.create=async o=>{const t={id:30,url:o.url,windowId:1,status:'complete'};s.tabs.push(t);return t;};
+
+ // page_fetch redacts response auth/cookie headers and camelCase tokens in body
+ const pf=await s.execute('page_fetch',{tabId:1,url:'/api'});
+ assert.equal(pf.headers['set-cookie'],'[redacted]');
+ assert.equal(pf.headers['x-api-key'],'[redacted]');
+ assert.equal(pf.json.accessToken,'[redacted]');
+
+ // blockedDomains blocks read-only tools too
+ await vm.runInContext("updateSafetyConfig({blockedDomains:['blocked.test'],readOnly:false})",s.context);
+ await assert.rejects(s.execute('get_page_text',{tabId:2}),/blocked/);
+ await assert.rejects(s.execute('responsive_workspace',{action:'open',url:'https://blocked.test/'}),/blocked/);
+
+ // readOnly blocks mutating responsive_workspace actions, allows status
+ await vm.runInContext("updateSafetyConfig({blockedDomains:[],readOnly:true})",s.context);
+ await assert.rejects(s.execute('responsive_workspace',{action:'open',url:'https://allowed.test/'}),/Read-Only/);
+ const st=await s.execute('responsive_workspace',{action:'status'});
+ assert.equal(st.activeCount,0);
+ await vm.runInContext("updateSafetyConfig({readOnly:false})",s.context);
+
+ // cross-origin //evil.com and javascript: rejected on navigate
+ const opened=await s.execute('responsive_workspace',{action:'open',url:'https://allowed.test/',viewports:['mobile-s'],autoAudit:false,waitMs:5});
+ await assert.rejects(s.execute('responsive_workspace',{action:'navigate',workspaceId:opened.workspaceId,path:'//evil.com'}),/Cross-origin/);
+ await assert.rejects(s.execute('responsive_workspace',{action:'navigate',workspaceId:opened.workspaceId,path:'javascript:alert(1)'}),/Invalid scheme|relative same-origin/);
+});
+
+test('indicators hide on client disconnect, native port disconnect, pause, and idle timeout, and reappear on reconnect',async()=>{
+ const s=setup([{id:1,url:'https://one.test'},{id:2,url:'https://two.test'}]);
+ s.chrome.scripting.executeScript=async()=>[{result:{title:'T',url:'https://one.test',text:'ok'}}];
+
+ // Client A controls tab 1, Client B controls tab 2
+ await s.execute('get_page_text',{tabId:1},{clientId:'client-a'});
+ await s.execute('get_page_text',{tabId:2},{clientId:'client-b'});
+ assert.ok(s.calls.some(c=>c[0]==='sendMessage'&&c[1]===1&&c[2]==='SHOW_AGENT_INDICATORS'));
+ assert.ok(s.calls.some(c=>c[0]==='sendMessage'&&c[1]===2&&c[2]==='SHOW_AGENT_INDICATORS'));
+
+ // Disconnect Client A -> hides tab 1 only, tab 2 stays controlled
+ s.calls.length=0;
+ await s.execute('_client_disconnect',{},{clientId:'client-a'});
+ assert.ok(s.calls.some(c=>c[0]==='sendMessage'&&c[1]===1&&c[2]==='HIDE_AGENT_INDICATORS'));
+ assert.ok(!s.calls.some(c=>c[0]==='sendMessage'&&c[1]===2&&c[2]==='HIDE_AGENT_INDICATORS'));
+ const st1=await s.execute('browser_status',{},{clientId:'observer'});
+ assert.deepEqual(Array.from(st1.controlledTabs),[2]);
+
+ // Reconnect Client A on tab 1 -> border & cursor reappear
+ s.calls.length=0;
+ await s.execute('get_page_text',{tabId:1},{clientId:'client-a'});
+ assert.ok(s.calls.some(c=>c[0]==='sendMessage'&&c[1]===1&&c[2]==='SHOW_AGENT_INDICATORS'));
+
+ // Pause suspends indicators, unpause restores them
+ s.calls.length=0;
+ await vm.runInContext("updateSafetyConfig({paused:true})",s.context);
+ assert.ok(s.calls.some(c=>c[0]==='sendMessage'&&c[1]===1&&c[2]==='HIDE_AGENT_INDICATORS'));
+ assert.ok(s.calls.some(c=>c[0]==='sendMessage'&&c[1]===2&&c[2]==='HIDE_AGENT_INDICATORS'));
+ s.calls.length=0;
+ await vm.runInContext("updateSafetyConfig({paused:false})",s.context);
+ assert.ok(s.calls.some(c=>c[0]==='sendMessage'&&c[1]===1&&c[2]==='SHOW_AGENT_INDICATORS'));
+ assert.ok(s.calls.some(c=>c[0]==='sendMessage'&&c[1]===2&&c[2]==='SHOW_AGENT_INDICATORS'));
+
+ // Idle timeout auto-hides indicator after inactivity
+ await s.execute('browser_config',{indicatorIdleMs:40},{clientId:'client-a'});
+ s.calls.length=0;
+ await s.execute('get_page_text',{tabId:1},{clientId:'client-a'});
+ await new Promise(r=>setTimeout(r,90));
+ assert.ok(s.calls.some(c=>c[0]==='sendMessage'&&c[1]===1&&c[2]==='HIDE_AGENT_INDICATORS'));
+
+ // Native port disconnect hides all remaining indicators
+ s.calls.length=0;
+ const portListeners={onDisconnect:[],onMessage:[]};
+ s.chrome.runtime.connectNative=()=>({
+  onDisconnect:{addListener(fn){portListeners.onDisconnect.push(fn);}},
+  onMessage:{addListener(fn){portListeners.onMessage.push(fn);}},
+  postMessage(){},
+  disconnect(){},
+ });
+ vm.runInContext('forceReconnect()',s.context);
+ await s.execute('get_page_text',{tabId:1},{clientId:'client-a'});
+ s.calls.length=0;
+ for(const fn of portListeners.onDisconnect)fn();
+ await new Promise(r=>setTimeout(r,30));
+ assert.ok(s.calls.some(c=>c[0]==='sendMessage'&&c[1]===1&&c[2]==='HIDE_AGENT_INDICATORS'));
+});

@@ -47,6 +47,7 @@ function hostMatchesDomain(host, pattern) {
 
 async function updateSafetyConfig(patch) {
   await safetyReady;
+  const wasPaused = safetyConfig.paused;
   if ('paused' in patch) safetyConfig.paused = !!patch.paused;
   if ('readOnly' in patch) safetyConfig.readOnly = !!patch.readOnly;
   if ('blockedDomains' in patch) safetyConfig.blockedDomains = normalizeDomainList(patch.blockedDomains);
@@ -54,19 +55,26 @@ async function updateSafetyConfig(patch) {
   if (chrome.storage?.local?.set) {
     await chrome.storage.local.set({ maxSafetyConfig: { ...safetyConfig } }).catch(() => {});
   }
+  if (!wasPaused && safetyConfig.paused && typeof suspendIndicatorsForPause === 'function') {
+    await suspendIndicatorsForPause().catch(() => {});
+  } else if (wasPaused && !safetyConfig.paused && typeof resumeIndicatorsAfterPause === 'function') {
+    await resumeIndicatorsAfterPause().catch(() => {});
+  }
   return { ...safetyConfig };
 }
 
-async function checkSafetyPolicy(name, tabId, extraUrl = null) {
+async function checkSafetyPolicy(name, tabId, extraUrl = null, action = null) {
   await safetyReady;
   if (safetyConfig.paused && !PAUSE_ALLOWED_TOOLS.has(name)) {
     throw Error('Max Browser is paused by user in popup; resume it to run tools');
   }
-  const isMutating = !READ_ONLY_SAFE_TOOLS.has(name);
+  const isMutating = name === 'responsive_workspace'
+    ? !['status', 'audit', 'screenshot'].includes(action || 'open')
+    : !READ_ONLY_SAFE_TOOLS.has(name);
   if (safetyConfig.readOnly && isMutating) {
-    throw Error(`Blocked by Read-Only safety mode (${name})`);
+    throw Error(`Blocked by Read-Only safety mode (${name}${action ? ':' + action : ''})`);
   }
-  if (!isMutating && name !== 'navigate') return;
+  if (!safetyConfig.blockedDomains.length && !safetyConfig.allowedDomains.length) return;
   const urlsToCheck = [];
   if (extraUrl) urlsToCheck.push(extraUrl);
   if (tabId !== undefined && tabId !== null) {
@@ -77,7 +85,12 @@ async function checkSafetyPolicy(name, tabId, extraUrl = null) {
   }
   for (const rawUrl of urlsToCheck) {
     const host = urlHost(rawUrl);
-    if (!host) continue;
+    if (!host) {
+      if (safetyConfig.allowedDomains.length && !(name === 'tabs_create' && String(rawUrl) === 'about:blank')) {
+        throw Error('URL without hostname is not in allowedDomains list');
+      }
+      continue;
+    }
     if (safetyConfig.blockedDomains.some(d => hostMatchesDomain(host, d))) {
       throw Error(`Domain "${host}" is blocked by Max Browser safety policy`);
     }
@@ -609,11 +622,11 @@ if (chrome.runtime?.onMessage?.addListener) {
           emulationSessions.delete(tid);
           mockSessions.delete(tid);
           clearLeaseTimer(tid);
-          highlightTabs.delete(tid);
           try { await chrome.debugger.detach({ tabId: tid }); } catch {}
-          try { await sendIndicatorMessage(tid, { type: 'HIDE_AGENT_INDICATORS' }); } catch {}
         }
-        await chrome.storage.session?.set?.({ highlightTabs: [] }).catch(() => {});
+        if (typeof hideAllActiveIndicators === 'function') {
+          await hideAllActiveIndicators().catch(() => {});
+        }
         sendResponse({ ok: true });
       })();
       return true;

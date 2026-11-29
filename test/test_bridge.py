@@ -188,7 +188,7 @@ class ToolValidation(unittest.TestCase):
         self.assertTrue(all(not l['result'].get('isError') for l in lines))
 
     def test_v20_tools_and_schemas(self):
-        self.assertEqual(len(bridge.TOOLS), 83)
+        self.assertEqual(len(bridge.TOOLS), 84)
         self.assertIn('extension_reload', {t[0] for t in bridge.TOOLS})
         bridge.validate_tool('extension_reload', {'waitForReconnect': True})
         bridge.validate_tool('cookies_set', {'name': 'sid', 'value': 'v1', 'httpOnly': True, 'sameSite': 'lax'})
@@ -334,7 +334,7 @@ class ToolValidation(unittest.TestCase):
         full_tools = bridge.get_profile_tools('full')
         core_tools = bridge.get_profile_tools('core')
         qa_tools = bridge.get_profile_tools('qa')
-        self.assertEqual(len(full_tools), 83)
+        self.assertEqual(len(full_tools), 84)
         self.assertEqual(len(core_tools), 24)
         self.assertGreater(len(qa_tools), len(core_tools))
         full_sz = len(json.dumps([{'name': n, 'description': d, 'inputSchema': bridge.schema(p, r)} for n, d, p, r in full_tools]))
@@ -463,6 +463,128 @@ class ToolValidation(unittest.TestCase):
         catalog_names = set(re.findall(r"name:\s*'([a-z0-9_]+)'", about_js))
         tool_names = {t[0] for t in bridge.TOOLS}
         self.assertEqual(catalog_names, tool_names)
+
+    def test_responsive_workspace_schema_validation_and_mcp_image(self):
+        import base64
+        bridge.validate_tool('responsive_workspace', {'action': 'open', 'url': 'https://example.com', 'preset': 'auto', 'autoAudit': True, 'captureScreenshot': True})
+        bridge.validate_tool('responsive_workspace', {
+            'action': 'open',
+            'mode': 'windows',
+            'viewports': ['mobile-s', 412, {'name': 'Custom', 'width': 900, 'height': 700, 'mobile': False, 'deviceScaleFactor': 1.5}],
+            'pages': ['/', '/catalog'],
+        })
+        bridge.validate_tool('responsive_workspace', {'action': 'audit', 'allPages': True, 'maxIssues': 15})
+        bridge.validate_tool('responsive_workspace', {'action': 'scroll', 'percent': 50})
+        bridge.validate_tool('responsive_workspace', {'action': 'navigate', 'path': '/about'})
+        bridge.validate_tool('responsive_workspace', {'action': 'update', 'fit': 'page', 'syncScroll': False})
+        bridge.validate_tool('responsive_workspace', {'action': 'update', 'fit': 'height', 'syncScroll': False})
+        bridge.validate_tool('responsive_workspace', {'action': 'status'})
+        bridge.validate_tool('responsive_workspace', {'action': 'close'})
+
+        for bad_args in [
+            {},
+            {'action': 'unknown'},
+            {'action': 'open', 'viewports': ['nonexistent-phone']},
+            {'action': 'open', 'viewports': [100]},
+            {'action': 'screenshot', 'savePath': '/etc/passwd'},
+            {'action': 'screenshot', 'savePath': '/home/u/.ssh/shot.png'},
+        ]:
+            with self.subTest(bad_args=bad_args), self.assertRaises(ValueError):
+                bridge.validate_tool('responsive_workspace', bad_args)
+
+        self.assertGreaterEqual(bridge.compute_timeout('responsive_workspace', {'action': 'open', 'pages': ['/', '/a', '/b']}), 60.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shot_path = pathlib.Path(tmp) / 'rw.png'
+            img_b64 = base64.b64encode(b'PNG_RW').decode()
+            with mock.patch.object(bridge, '_send_browser', return_value={'opened': True, 'image': img_b64, 'mimeType': 'image/png'}):
+                res = bridge.browser('responsive_workspace', {'action': 'screenshot', 'savePath': str(shot_path), 'returnImage': True})
+            self.assertEqual(shot_path.read_bytes(), b'PNG_RW')
+            self.assertEqual(res['savedPath'], str(shot_path))
+            mcp_items = bridge.format_mcp_content('responsive_workspace', res)
+            self.assertEqual([i['type'] for i in mcp_items], ['image', 'text'])
+
+    def test_all_tool_schemas_have_valid_json_schema_types(self):
+        valid_types = {'object', 'array', 'string', 'integer', 'number', 'boolean', 'null'}
+
+        def walk(obj, path, parent_key=None):
+            if isinstance(obj, dict):
+                if parent_key != 'properties' and 'type' in obj:
+                    self.assertIn(obj['type'], valid_types, f'Invalid schema type at {path}: {obj["type"]}')
+                for k, v in obj.items():
+                    walk(v, f'{path}.{k}', k)
+            elif isinstance(obj, list):
+                for i, v in enumerate(obj):
+                    walk(v, f'{path}[{i}]', None)
+
+        for name, _, props, req in bridge.TOOLS:
+            walk(bridge.schema(props, req), name)
+
+    def test_security_symlink_and_non_finite_number_validation(self):
+        with self.assertRaises(ValueError):
+            bridge.validate_tool('wait', {'ms': float('nan')})
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = pathlib.Path(tmp)
+            ssh_dir = tmp_p / '.ssh'
+            ssh_dir.mkdir()
+            secret = ssh_dir / 'id_rsa'
+            secret.write_text('dummy')
+            link_dir = tmp_p / 'dirlink'
+            link_dir.symlink_to(ssh_dir)
+            with self.assertRaises(ValueError):
+                bridge.validate_tool('screenshot', {'savePath': str(link_dir / 'out.png')})
+            link_file = tmp_p / 'filelink.png'
+            link_file.symlink_to(secret)
+            with self.assertRaises(ValueError):
+                bridge.validate_tool('screenshot', {'savePath': str(link_file)})
+
+    def test_native_presence_disconnect_emits_client_disconnect_and_indicator_idle_ms(self):
+        bridge.validate_tool('browser_config', {'indicatorIdleMs': 0})
+        bridge.validate_tool('browser_config', {'indicatorIdleMs': 60000})
+        with self.assertRaises(ValueError):
+            bridge.validate_tool('browser_config', {'indicatorIdleMs': 600001})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = pathlib.Path(tmpdir) / 'browser.sock'
+            stdin_r, stdin_w = os.pipe()
+            stdout_r, stdout_w = os.pipe()
+
+            def run_native():
+                with mock.patch.object(bridge, 'BASE', pathlib.Path(tmpdir)), \
+                     mock.patch.object(bridge, 'SOCKET', str(sock_path)), \
+                     mock.patch('sys.stdin', io.TextIOWrapper(os.fdopen(stdin_r, 'rb'))), \
+                     mock.patch('sys.stdout', io.TextIOWrapper(os.fdopen(stdout_w, 'wb'))), \
+                     mock.patch('os._exit', side_effect=SystemExit):
+                    try:
+                        bridge.native()
+                    except SystemExit:
+                        pass
+
+            t = threading.Thread(target=run_native, daemon=True)
+            t.start()
+            for _ in range(40):
+                if sock_path.exists():
+                    break
+                threading.Event().wait(0.02)
+            self.assertTrue(sock_path.exists())
+
+            with socket.socket(socket.AF_UNIX) as p_sock:
+                p_sock.connect(str(sock_path))
+                p_sock.sendall(json.dumps({'_presence': True, 'clientId': 'agent-xyz'}).encode() + b'\n')
+                ack = p_sock.makefile('rb').readline(1024)
+                self.assertEqual(json.loads(ack), {'ok': True})
+
+            head = os.read(stdout_r, 4)
+            size = struct.unpack('<I', head)[0]
+            msg = json.loads(os.read(stdout_r, size))
+            self.assertEqual(msg['name'], '_client_disconnect')
+            self.assertEqual(msg['clientId'], 'agent-xyz')
+            os.close(stdin_w)
+            t.join(timeout=2)
+            try:
+                os.close(stdout_r)
+            except OSError:
+                pass
 
 
 if __name__ == '__main__':

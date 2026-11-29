@@ -13,10 +13,30 @@ const coordinateContexts = new Map();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 let highlightTabs = new Set();
 let disabledHighlightTabs = new Set();
-const highlightReady = chrome.storage.session.get(['highlightTabs', 'disabledHighlightTabs']).then(data => {
+const clientHighlightTabs = new Map();
+const clientLastActivity = new Map();
+const clientIdleTimers = new Map();
+const pausedHighlightTabs = new Set();
+const highlightReady = chrome.storage.session.get(['highlightTabs', 'disabledHighlightTabs', 'clientHighlightTabs']).then(data => {
   highlightTabs = new Set(data.highlightTabs || []);
   disabledHighlightTabs = new Set(data.disabledHighlightTabs || []);
-});
+  if (data.clientHighlightTabs && typeof data.clientHighlightTabs === 'object') {
+    for (const [cid, tids] of Object.entries(data.clientHighlightTabs)) {
+      if (Array.isArray(tids) && tids.length) clientHighlightTabs.set(cid, new Set(tids));
+    }
+  }
+}).catch(() => {});
+async function persistHighlightState() {
+  const serialized = {};
+  for (const [cid, set] of clientHighlightTabs.entries()) {
+    if (set.size) serialized[cid] = Array.from(set);
+  }
+  await chrome.storage?.session?.set?.({
+    highlightTabs: Array.from(highlightTabs),
+    disabledHighlightTabs: Array.from(disabledHighlightTabs),
+    clientHighlightTabs: serialized,
+  })?.catch?.(() => {});
+}
 function hasPersistentDebugger(tabId) {
   return !!(
     diagnosticSessions.get(tabId)?.attached ||
@@ -389,7 +409,7 @@ async function sendIndicatorMessage(tabId, msg, timeoutMs = 450) {
     return await trySend();
   } catch (e) {
     const m = String(e?.message || e);
-    if (m.includes('Receiving end does not exist') || m.includes('Could not establish connection')) {
+    if (msg?.type !== 'HIDE_AGENT_INDICATORS' && (m.includes('Receiving end does not exist') || m.includes('Could not establish connection'))) {
       try {
         await chrome.scripting.executeScript({ target: { tabId }, files: ['cursor-motion.js', 'visual-indicator.js'] });
         return await trySend();
@@ -423,16 +443,136 @@ async function drawHighlight(tabId, enabled, label = '', rest = true) {
   return { enabled: true };
 }
 
-async function markControlled(tabId, enabled = true, explicit = false, label = '', rest = true) {
+function touchClientActivity(clientId = 'default') {
+  const cid = clientId || 'default';
+  clientLastActivity.set(cid, Date.now());
+  const prevTimer = clientIdleTimers.get(cid);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    clientIdleTimers.delete(cid);
+  }
+  const idleMs = typeof runtimeConfig !== 'undefined' ? (runtimeConfig.indicatorIdleMs ?? 60000) : 60000;
+  if (idleMs > 0) {
+    const t = setTimeout(() => {
+      clientIdleTimers.delete(cid);
+      hideIndicatorsForClient(cid, { idleOnly: true }).catch(() => {});
+    }, idleMs);
+    clientIdleTimers.set(cid, t);
+  }
+}
+
+async function hideIndicatorsForClient(clientId = 'default', opts = {}) {
+  await highlightReady;
+  const cid = clientId || 'default';
+  const prevTimer = clientIdleTimers.get(cid);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    clientIdleTimers.delete(cid);
+  }
+  if (!opts.idleOnly) {
+    clientLastActivity.delete(cid);
+    if (typeof lastControlledTabs !== 'undefined') lastControlledTabs.delete(cid);
+    if (typeof releaseDebuggerLeases === 'function') await releaseDebuggerLeases(cid).catch(() => {});
+  }
+  const owned = clientHighlightTabs.get(cid);
+  if (!owned || !owned.size) {
+    clientHighlightTabs.delete(cid);
+    return { hiddenTabs: [] };
+  }
+  const tabs = Array.from(owned);
+  clientHighlightTabs.delete(cid);
+  const hiddenTabs = [];
+  for (const tid of tabs) {
+    let stillOwned = false;
+    for (const otherSet of clientHighlightTabs.values()) {
+      if (otherSet.has(tid)) { stillOwned = true; break; }
+    }
+    if (!stillOwned) {
+      highlightTabs.delete(tid);
+      pausedHighlightTabs.delete(tid);
+      hiddenTabs.push(tid);
+      await drawHighlight(tid, false).catch(() => {});
+    }
+  }
+  await persistHighlightState();
+  return { hiddenTabs };
+}
+
+async function hideAllActiveIndicators() {
+  await highlightReady;
+  for (const t of clientIdleTimers.values()) clearTimeout(t);
+  clientIdleTimers.clear();
+  clientLastActivity.clear();
+  if (typeof lastControlledTabs !== 'undefined') lastControlledTabs.clear();
+  const allTabs = new Set(highlightTabs);
+  for (const set of clientHighlightTabs.values()) {
+    for (const tid of set) allTabs.add(tid);
+  }
+  highlightTabs.clear();
+  clientHighlightTabs.clear();
+  pausedHighlightTabs.clear();
+  for (const tid of allTabs) {
+    await drawHighlight(tid, false).catch(() => {});
+  }
+  await persistHighlightState();
+  return { hiddenTabs: Array.from(allTabs) };
+}
+
+async function suspendIndicatorsForPause() {
+  await highlightReady;
+  for (const tid of highlightTabs) {
+    pausedHighlightTabs.add(tid);
+    await drawHighlight(tid, false).catch(() => {});
+  }
+}
+
+async function resumeIndicatorsAfterPause() {
+  await highlightReady;
+  const toRestore = Array.from(pausedHighlightTabs);
+  pausedHighlightTabs.clear();
+  for (const tid of toRestore) {
+    if (highlightTabs.has(tid) && !disabledHighlightTabs.has(tid)) {
+      await drawHighlight(tid, true, '', true).catch(() => {});
+    }
+  }
+}
+
+async function sweepIdleIndicators() {
+  const idleMs = typeof runtimeConfig !== 'undefined' ? (runtimeConfig.indicatorIdleMs ?? 60000) : 60000;
+  if (idleMs <= 0) return;
+  const now = Date.now();
+  for (const [cid, ts] of Array.from(clientLastActivity.entries())) {
+    if (now - ts >= idleMs && clientHighlightTabs.has(cid)) {
+      await hideIndicatorsForClient(cid, { idleOnly: true }).catch(() => {});
+    }
+  }
+}
+
+async function markControlled(tabId, enabled = true, explicit = false, label = '', rest = true, clientId = 'default') {
   await highlightReady;
   if (!explicit && disabledHighlightTabs.has(tabId)) return { enabled: false };
+  const cid = clientId || 'default';
   const hadHighlight = highlightTabs.has(tabId);
   const hadDisabled = disabledHighlightTabs.has(tabId);
   if (explicit) { if (enabled) disabledHighlightTabs.delete(tabId); else disabledHighlightTabs.add(tabId); }
-  if (enabled) highlightTabs.add(tabId); else highlightTabs.delete(tabId);
-  const changed = hadHighlight !== highlightTabs.has(tabId) || hadDisabled !== disabledHighlightTabs.has(tabId);
+  let ownerChanged = false;
+  if (enabled) {
+    highlightTabs.add(tabId);
+    let set = clientHighlightTabs.get(cid);
+    if (!set) { set = new Set(); clientHighlightTabs.set(cid, set); }
+    if (!set.has(tabId)) { set.add(tabId); ownerChanged = true; }
+    touchClientActivity(cid);
+  } else {
+    highlightTabs.delete(tabId);
+    pausedHighlightTabs.delete(tabId);
+    for (const [ownerId, set] of clientHighlightTabs.entries()) {
+      if (set.delete(tabId)) ownerChanged = true;
+      if (!set.size) clientHighlightTabs.delete(ownerId);
+    }
+  }
+  const changed = hadHighlight !== highlightTabs.has(tabId) || hadDisabled !== disabledHighlightTabs.has(tabId) || ownerChanged;
   if (changed) {
-    await chrome.storage.session.set({ highlightTabs: Array.from(highlightTabs), disabledHighlightTabs: Array.from(disabledHighlightTabs) });
+    await persistHighlightState();
   }
   try { await drawHighlight(tabId, enabled, label, rest); } catch (e) { return { enabled, pending: true, reason: e.message }; }
   return { enabled };
@@ -444,7 +584,9 @@ chrome.tabs.onUpdated.addListener(async (tabId, change) => {
     if (typeof clearMarks === 'function') clearMarks(tabId);
   }
   await highlightReady;
-  if (change.status === 'complete' && highlightTabs.has(tabId)) try { await drawHighlight(tabId, true, '', true); } catch {}
+  if (change.status === 'complete' && highlightTabs.has(tabId) && !safetyConfig?.paused) {
+    try { await drawHighlight(tabId, true, '', true); } catch {}
+  }
 });
 chrome.tabs.onRemoved.addListener(async tabId => {
   if (typeof clearControlledTab === 'function') clearControlledTab(tabId);
@@ -464,8 +606,14 @@ chrome.tabs.onRemoved.addListener(async tabId => {
   await highlightReady;
   const hadH = highlightTabs.delete(tabId);
   const hadD = disabledHighlightTabs.delete(tabId);
-  if (hadH || hadD) {
-    await chrome.storage.session.set({ highlightTabs: Array.from(highlightTabs), disabledHighlightTabs: Array.from(disabledHighlightTabs) });
+  pausedHighlightTabs.delete(tabId);
+  let hadOwner = false;
+  for (const [cid, set] of clientHighlightTabs.entries()) {
+    if (set.delete(tabId)) hadOwner = true;
+    if (!set.size) clientHighlightTabs.delete(cid);
+  }
+  if (hadH || hadD || hadOwner) {
+    await persistHighlightState();
   }
 });
 
@@ -545,8 +693,8 @@ function record(session, type, event) {
 function redactBody(raw, maxChars = 8192) {
   if (raw === undefined || raw === null) return raw;
   let s = String(raw)
-    .replace(/("(?:password|passwd|pwd|token|access_token|refresh_token|id_token|secret|secret_token|auth_token|client_secret|private_key|api_?key|authorization|jwt|session_id|csrf_token|cookie)"\s*:\s*)"[^"]*"/gi, '$1"[redacted]"')
-    .replace(/((?:^|&)(?:password|passwd|pwd|token|access_token|refresh_token|id_token|secret|secret_token|auth_token|client_secret|private_key|api_?key|authorization|jwt|session_id|csrf_token)=)[^&]*/gi, '$1[redacted]')
+    .replace(/("(?:password|passwd|pwd|token|access_?token|refresh_?token|id_?token|secret|secret_?token|auth_?token|client_?secret|private_?key|api_?key|authorization|jwt|session_?id|csrf_?token|cookie)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi, '$1"[redacted]"')
+    .replace(/((?:^|&)(?:password|passwd|pwd|token|access_?token|refresh_?token|id_?token|secret|secret_?token|auth_?token|client_?secret|private_?key|api_?key|authorization|jwt|session_?id|csrf_?token)=)[^&]*/gi, '$1[redacted]')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g, '[redacted-jwt]');
   return s.length > maxChars ? s.slice(0, maxChars) + '\n...[truncated]' : s;
@@ -855,7 +1003,7 @@ chrome.debugger.onEvent.addListener((source, method, p) => {
   } else if (method === 'Runtime.consoleAPICalled') {
     record(session, 'console', {
       level: p.type,
-      text: p.args.map(arg => String(arg.value ?? arg.description ?? arg.type).slice(0, 2000)).join(' ').slice(0, 10000),
+      text: redactBody(p.args.map(arg => String(arg.value ?? arg.description ?? arg.type).slice(0, 2000)).join(' '), 10000),
       url: redactUrl(p.stackTrace?.callFrames?.[0]?.url),
     });
   } else if (method === 'Runtime.exceptionThrown') {
@@ -863,12 +1011,12 @@ chrome.debugger.onEvent.addListener((source, method, p) => {
       .map(f => `  at ${f.functionName || '<anonymous>'} (${redactUrl(f.url)}:${f.lineNumber}:${f.columnNumber})`).join('\n');
     record(session, 'console', {
       level: 'exception',
-      text: p.exceptionDetails.exception?.description || p.exceptionDetails.text,
+      text: redactBody(p.exceptionDetails.exception?.description || p.exceptionDetails.text, 10000),
       url: redactUrl(p.exceptionDetails.url),
       ...(frames ? { stackTrace: frames } : {}),
     });
   } else if (method === 'Log.entryAdded') {
-    record(session, 'console', { level: p.entry.level, text: p.entry.text.slice(0, 10000), url: redactUrl(p.entry.url) });
+    record(session, 'console', { level: p.entry.level, text: redactBody(p.entry.text, 10000), url: redactUrl(p.entry.url) });
   }
 });
 
@@ -1171,7 +1319,7 @@ async function executeAdvanced(name, a, meta = {}) {
       permissions: await chrome.permissions.getAll(),
     };
   }
-  if (name === 'control_indicator') return markControlled(a.tabId, a.enabled, true);
+  if (name === 'control_indicator') return markControlled(a.tabId, a.enabled, true, '', true, dbgOpts.clientId);
   if (name === 'frames_list') {
     const results = await chrome.scripting.executeScript({ target: { tabId: a.tabId, allFrames: true }, world: 'ISOLATED', func: () => ({ url: location.href, title: document.title, readyState: document.readyState }) });
     return results.map(r => ({ frameId: r.frameId, documentId: r.documentId, ...r.result, error: r.error }));
@@ -1877,6 +2025,7 @@ async function executeAdvanced(name, a, meta = {}) {
   }
 
   if (name === 'download_start') {
+    if (!/^https?:/i.test(String(a.url || ''))) throw Error('download_start requires an http:// or https:// URL');
     const options = { url: a.url, saveAs: !!a.saveAs, conflictAction: 'uniquify' };
     if (a.filename) options.filename = a.filename;
     const id = await chrome.downloads.download(options);

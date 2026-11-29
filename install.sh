@@ -67,7 +67,7 @@ if [ "$RUN_TEST" -eq 1 ]; then
     cd "$DIR"
     "$PYTHON_BIN" -m py_compile bridge.py test/test_bridge.py test/live_smoke.py
     "$PYTHON_BIN" -c "import json; [json.load(open(f)) for f in ('extension/manifest.json','INSTALL.json')]"
-    for js in extension/background.js extension/advanced.js extension/dom.js extension/fast-dom.js extension/features.js extension/v3.js extension/about.js extension/popup.js extension/recorder.js extension/visual-indicator.js extension/cursor-motion.js; do
+    for js in extension/background.js extension/advanced.js extension/dom.js extension/fast-dom.js extension/features.js extension/v3.js extension/responsive.js extension/about.js extension/popup.js extension/recorder.js extension/visual-indicator.js extension/cursor-motion.js; do
       node --check "$js"
     done
     "$PYTHON_BIN" -m unittest discover -s test -p 'test_*.py' -v
