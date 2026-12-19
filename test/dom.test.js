@@ -752,3 +752,26 @@ test('detect_breakpoints and responsive_grid_mount/audit/scroll/close work on sa
   assert.ok(mPage.scale > mRow.scale, `expected page scale (${mPage.scale}) > row scale (${mRow.scale})`);
   await env.op('responsive_grid_close', {});
 });
+
+test('wait_change returns compact settleReason and settle_probe returns mutation delta', async () => {
+  const env = createDomEnv();
+  const el = new env.FakeElement('div', { id: 'msg' }, 'Old');
+  env.document.body.appendChild(el);
+  setTimeout(() => { el.textContent = 'New'; }, 35);
+  const res = await env.op('wait_change', { selector: '#msg', timeoutMs: 800 });
+  assert.equal(res.verified, true);
+  assert.equal(res.current, 'New');
+  assert.equal(res.settleReason, 'value_changed');
+
+  const pr1 = await env.op('settle_probe', { reset: true });
+  assert.equal(pr1.mutations, 0);
+  assert.equal(pr1.layoutDelta, 0);
+  env.context.window.__maxSettleProbe.mutations = 4;
+  env.context.window.__maxSettleProbe.layoutDelta = 2;
+  const pr2 = await env.op('settle_probe', {});
+  assert.equal(pr2.mutations, 4);
+  assert.equal(pr2.layoutDelta, 2);
+  const pr3 = await env.op('settle_probe', {});
+  assert.equal(pr3.mutations, 0);
+  assert.equal(pr3.layoutDelta, 0);
+});

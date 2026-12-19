@@ -42,19 +42,64 @@ async function updateRuntimeConfig(patch = {}) {
 }
 
 function fastHashString(str) {
+  // Full non-sampled dual-lane FNV-1a + DJB2-xor hash with avalanche mixing.
   let h1 = 0x811c9dc5;
-  let h2 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
   const s = String(str || '');
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
     h1 ^= c;
     h1 = Math.imul(h1, 0x01000193);
-    if ((i & 1) === 0) {
-      h2 ^= c;
-      h2 = Math.imul(h2, 0x01000193);
-    }
+    h2 = Math.imul(h2 ^ (c + i), 0x01000193);
   }
+  h1 ^= h2 >>> 13;
+  h1 = Math.imul(h1, 0x85ebca6b);
+  h1 ^= h1 >>> 16;
+  h2 ^= h1 >>> 13;
+  h2 = Math.imul(h2, 0xc2b2ae35);
+  h2 ^= h2 >>> 16;
   return ((h1 >>> 0).toString(16).padStart(8, '0')) + ((h2 >>> 0).toString(16).padStart(8, '0'));
+}
+
+const _sha256Encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+
+async function sha256BufferHex(rawBase64) {
+  const s = String(rawBase64 || '');
+  if (globalThis.crypto?.subtle?.digest) {
+    let bytes = null;
+    if (typeof Uint8Array.fromBase64 === 'function') {
+      try { bytes = Uint8Array.fromBase64(s); } catch { bytes = null; }
+    }
+    if (!bytes && _sha256Encoder) {
+      // Canonicalize ASCII whitespace (only if present via fast indexOf scan) and trim
+      // trailing '=' padding in O(1), then encode directly to avoid atob() binary-string churn.
+      let canon = s;
+      if (canon.indexOf('\n') !== -1 || canon.indexOf('\r') !== -1 || canon.indexOf(' ') !== -1 || canon.indexOf('\t') !== -1 || canon.indexOf('\f') !== -1) {
+        canon = canon.replace(/[\t\n\f\r ]+/g, '');
+      }
+      let end = canon.length;
+      while (end > 0 && canon.charCodeAt(end - 1) === 61) end--;
+      if (end < canon.length) canon = canon.slice(0, end);
+      const buf = new Uint8Array(canon.length);
+      const { read, written } = _sha256Encoder.encodeInto(canon, buf);
+      bytes = read === canon.length ? (written === buf.length ? buf : buf.subarray(0, written)) : _sha256Encoder.encode(canon);
+    }
+    if (!bytes) {
+      try {
+        const bin = atob(s);
+        bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      } catch {
+        bytes = new Uint8Array(s.length);
+        for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i) & 0xff;
+      }
+    }
+    const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes));
+    let hex = '';
+    for (let i = 0; i < digest.length; i++) hex += digest[i].toString(16).padStart(2, '0');
+    return hex;
+  }
+  return fastHashString(s);
 }
 
 const lastScreenshotHashes = new Map();
@@ -761,7 +806,7 @@ async function executeV3(name, a, meta = {}) {
       count: sliced.length,
       log: {
         version: '1.2',
-        creator: { name: 'Max Browser', version: chrome.runtime?.getManifest?.()?.version || '3.0.3' },
+        creator: { name: 'Max Browser', version: chrome.runtime?.getManifest?.()?.version || '3.0.5' },
         entries: sliced,
       },
     };

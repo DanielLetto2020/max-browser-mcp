@@ -586,6 +586,75 @@ class ToolValidation(unittest.TestCase):
             except OSError:
                 pass
 
+    def test_save_helpers_block_symlinks_and_sensitive_dirs(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = pathlib.Path(td) / 'real.png'
+            target.write_bytes(b'ok')
+            link = pathlib.Path(td) / 'link.png'
+            link.symlink_to(target)
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                bridge._save_b64_file(str(link), 'AAAA')
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                bridge._write_private_text(link, 'data')
+            sens = pathlib.Path(td) / '.ssh' / 'out.png'
+            with self.assertRaisesRegex(ValueError, 'sensitive'):
+                bridge._save_b64_file(str(sens), 'AAAA')
+            with self.assertRaisesRegex(ValueError, 'sensitive'):
+                bridge._write_private_text(sens, 'data')
+            safe = pathlib.Path(td) / 'safe.bin'
+            self.assertEqual(bridge._save_b64_file(str(safe), 'AAEC'), 3)
+            self.assertEqual(safe.read_bytes(), b'\x00\x01\x02')
+
+    def test_concise_schemas_preserve_contract_and_shrink_size(self):
+        def structure(obj):
+            if isinstance(obj, dict):
+                return {
+                    k: structure(v)
+                    for k, v in obj.items()
+                    if k != 'description'
+                }
+            if isinstance(obj, list):
+                return [structure(x) for x in obj]
+            return obj
+
+        for profile in ('core', 'qa', 'full'):
+            raw_tools = bridge.get_profile_tools(profile)
+            raw_payload = [
+                {'name': n, 'description': d, 'inputSchema': bridge.schema(p, r)}
+                for n, d, p, r in raw_tools
+            ]
+            concise_payload = [bridge._concise_tool(*t) for t in raw_tools]
+            self.assertEqual(structure(raw_payload), structure(concise_payload))
+            raw_b = len(json.dumps(raw_payload))
+            con_b = len(json.dumps(concise_payload))
+            self.assertLessEqual(con_b, int(raw_b * 0.80), f'{profile}: {con_b} vs {raw_b}')
+
+    def test_selectors_ipc_broker_event_write_interest_and_chunk_gc(self):
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = pathlib.Path(td) / 'b.sock'
+            in_r, in_w = os.pipe()
+            out_r, out_w = os.pipe()
+            broker = bridge.SelectorsIpcBroker(str(sock_path), in_r, out_w, max_chunk_age=0.05)
+            try:
+                # EVENT_WRITE must not be registered while native out queue is empty
+                self.assertNotIn(out_w, broker.sel.get_map())
+                # Stale chunk buffer must be purged by sweep
+                now = time.monotonic()
+                broker.chunks[(broker.epoch, 'm1')] = [2, {}, 0, None, now - 10.0]
+                broker._next_sweep = 0.0
+                broker._sweep(now)
+                self.assertEqual(len(broker.chunks), 0)
+            finally:
+                broker.sel.close()
+                broker.srv.close()
+                broker._cleanup_socket()
+                for fd in (in_r, in_w, out_r, out_w):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -14,7 +14,7 @@ async function refresh() {
   const dot = document.getElementById('conn-dot');
   const connText = document.getElementById('conn-text');
   const ver = document.getElementById('version-badge');
-  ver.textContent = 'v' + (st.version || '3.0.3');
+  ver.textContent = 'v' + (st.version || '3.0.5');
 
   if (st.connected) {
     dot.className = 'dot ok';

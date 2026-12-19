@@ -16,16 +16,19 @@ const safetyReady = (chrome.storage?.local?.get
     }).catch(() => {})
   : Promise.resolve());
 
+const LOCAL_TELEMETRY_TOOLS = new Set([
+  'browser_status', 'performance_metrics', 'audit_layout', 'audit_responsive',
+  'accessibility_audit', 'diagnostics_get', 'diagnostics_stop', 'network_har_export',
+]);
 const READ_ONLY_SAFE_TOOLS = new Set([
-  'browser_status', 'safety_config', 'extension_reload', 'tabs_list', 'windows_list',
+  ...LOCAL_TELEMETRY_TOOLS,
+  'safety_config', 'extension_reload', 'tabs_list', 'windows_list',
   'groups_list', 'frames_list', 'get_page_text', 'read_dom', 'page_snapshot',
-  'find_elements', 'query_elements', 'screenshot', 'audit_layout', 'audit_responsive',
-  'performance_metrics', 'get_styles', 'highlight_element', 'diagnostics_start',
-  'diagnostics_get', 'diagnostics_stop', 'wait_for', 'wait_change', 'wait_page',
-  'wait_network', 'wait_tab', 'wait', 'storage_get', 'cookies_list', 'downloads_list',
-  'download_wait', 'clipboard_read', 'print_to_pdf', 'control_indicator', 'recorder_control',
-  'browser_config', 'extract_structured', 'scroll_to_text', 'accessibility_audit', 'visual_diff',
-  'wait_until_js', 'network_har_export', 'bookmarks_and_history', 'page_markdown', 'page_fetch', 'replay_request',
+  'find_elements', 'query_elements', 'screenshot', 'get_styles', 'highlight_element',
+  'wait_for', 'wait_change', 'wait_page', 'wait_network', 'wait_tab', 'wait',
+  'storage_get', 'cookies_list', 'downloads_list', 'download_wait', 'clipboard_read',
+  'print_to_pdf', 'control_indicator', 'browser_config', 'extract_structured',
+  'scroll_to_text', 'visual_diff', 'wait_until_js', 'bookmarks_and_history', 'page_markdown',
 ]);
 
 const PAUSE_ALLOWED_TOOLS = new Set(['browser_status', 'safety_config', 'extension_reload']);
@@ -63,14 +66,16 @@ async function updateSafetyConfig(patch) {
   return { ...safetyConfig };
 }
 
-async function checkSafetyPolicy(name, tabId, extraUrl = null, action = null) {
+async function checkSafetyPolicy(name, tabId, extraUrl = null, action = null, toolArgs = null) {
   await safetyReady;
   if (safetyConfig.paused && !PAUSE_ALLOWED_TOOLS.has(name)) {
     throw Error('Max Browser is paused by user in popup; resume it to run tools');
   }
+  const isSafeFetch = name === 'page_fetch' && toolArgs && typeof toolArgs === 'object'
+    && ['GET', 'HEAD', 'OPTIONS'].includes(String(toolArgs.method || 'GET').toUpperCase());
   const isMutating = name === 'responsive_workspace'
     ? !['status', 'audit', 'screenshot'].includes(action || 'open')
-    : !READ_ONLY_SAFE_TOOLS.has(name);
+    : !(READ_ONLY_SAFE_TOOLS.has(name) || isSafeFetch);
   if (safetyConfig.readOnly && isMutating) {
     throw Error(`Blocked by Read-Only safety mode (${name}${action ? ':' + action : ''})`);
   }
@@ -81,11 +86,18 @@ async function checkSafetyPolicy(name, tabId, extraUrl = null, action = null) {
     try {
       const tab = await chrome.tabs.get(tabId);
       if (tab?.url) urlsToCheck.push(tab.url);
-    } catch {}
+    } catch {
+      throw Error('Tab URL unavailable under active domain safety policy (fail-closed)');
+    }
   }
   for (const rawUrl of urlsToCheck) {
-    const host = urlHost(rawUrl);
+    const trimmed = String(rawUrl || '').trim();
+    const host = urlHost(trimmed.startsWith('//') ? 'https:' + trimmed : trimmed);
     if (!host) {
+      if (trimmed.startsWith('/') && !trimmed.startsWith('//')) continue;
+      if (/^(file|javascript|data):/i.test(String(rawUrl))) {
+        throw Error('Scheme blocked by Max Browser safety policy');
+      }
       if (safetyConfig.allowedDomains.length && !(name === 'tabs_create' && String(rawUrl) === 'about:blank')) {
         throw Error('URL without hostname is not in allowedDomains list');
       }
@@ -175,6 +187,15 @@ function notifyNetworkWaiters(tabId, eventType, data) {
   for (const w of Array.from(waiters)) {
     w.onEvent(eventType, data);
   }
+}
+
+function failNetworkWaiters(tabId, reason = 'detached') {
+  const waiters = networkWaiters.get(tabId);
+  if (!waiters || !waiters.size) return;
+  for (const w of Array.from(waiters)) {
+    try { w.onEvent('failed', { requestId: null, errorText: `debugger_detached:${reason}` }); } catch {}
+  }
+  networkWaiters.delete(tabId);
 }
 
 function base64ToUtf8(b64) {
@@ -572,7 +593,7 @@ if (chrome.runtime?.onMessage?.addListener) {
         typeof runtimeConfigReady !== 'undefined' ? runtimeConfigReady : Promise.resolve(),
       ]).then(() => {
         sendResponse({
-          version: chrome.runtime?.getManifest?.()?.version || '3.0.3',
+          version: chrome.runtime?.getManifest?.()?.version || '3.0.5',
           connected: !!port,
           lastConnectionError: connectionError || null,
           safetyConfig: { ...safetyConfig },

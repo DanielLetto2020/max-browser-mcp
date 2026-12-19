@@ -13,7 +13,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage && !globalThis.__
       return;
     }
     if (msg.type === 'MAX_PAGE_OP') {
-      if (typeof globalThis.__maxBrowserPageOp !== 'function') {
+      if (typeof globalThis.__maxBrowserPageOp !== 'function' || (msg.domVersion && globalThis.__maxBrowserDomVersion !== msg.domVersion)) {
         sendResponse({ ok: false, needsInject: true });
         return;
       }

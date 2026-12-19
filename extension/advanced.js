@@ -6,6 +6,53 @@ const debuggerLeases = new Map();
 const lastSnapshots = new Map();
 const debuggerQueues = new Map();
 const childSessions = new Map();
+const frameEpochs = new Map();
+const frameTargets = new Map();
+
+function getFrameEpoch(tabId, frameId = 0) {
+  let m = frameEpochs.get(tabId);
+  if (!m) { m = new Map([[0, 1]]); frameEpochs.set(tabId, m); }
+  const key = frameId ?? 0;
+  if (!m.has(key)) m.set(key, 1);
+  return m.get(key);
+}
+
+function bumpFrameEpoch(tabId, frameId = 0) {
+  let m = frameEpochs.get(tabId);
+  if (!m) { m = new Map([[0, 1]]); frameEpochs.set(tabId, m); }
+  const key = frameId ?? 0;
+  m.set(key, getFrameEpoch(tabId, key) + 1);
+  if (key === 0) {
+    for (const fid of Array.from(m.keys())) {
+      if (fid !== 0) m.set(fid, (m.get(fid) || 1) + 1);
+    }
+    frameTargets.delete(tabId);
+  }
+}
+
+function bindFrameTarget(tabId, frameId, sessionId, targetId) {
+  let m = frameTargets.get(tabId);
+  if (!m) { m = new Map(); frameTargets.set(tabId, m); }
+  m.set(frameId ?? 0, { sessionId, targetId });
+}
+
+function acquireFrameLease(tabId, frameId = 0, targetId = null, clientId = 'default') {
+  const fkey = frameId ?? 0;
+  const epoch = getFrameEpoch(tabId, fkey);
+  const bound = frameTargets.get(tabId)?.get(fkey);
+  const resolvedTarget = targetId || bound?.targetId || null;
+  return { tabId, frameId: fkey, frameEpoch: epoch, targetId: resolvedTarget, clientId, key: `${tabId}:${fkey}:${epoch}:${resolvedTarget || 'root'}` };
+}
+
+function assertFrameLeaseValid(lease) {
+  if (!lease || !hasPersistentDebugger(lease.tabId)) throw Error('stale_cdp_lease:detached');
+  const curEpoch = getFrameEpoch(lease.tabId, lease.frameId);
+  if (curEpoch !== lease.frameEpoch) throw Error(`stale_cdp_lease:frame_epoch:${curEpoch}!=${lease.frameEpoch}`);
+  const bound = frameTargets.get(lease.tabId)?.get(lease.frameId);
+  if (bound && lease.targetId && bound.targetId !== lease.targetId) {
+    throw Error('stale_cdp_lease:target_changed');
+  }
+}
 const openDialogs = new Map();
 const dialogAttachedTabs = new Set();
 const dialogWaiters = new Map();
@@ -218,14 +265,125 @@ function redactUrl(rawUrl) {
 
 function urlHost(rawUrl) {
   if (!rawUrl) return '';
-  try { return new URL(rawUrl).hostname || ''; } catch { return ''; }
+  const s = String(rawUrl).trim();
+  if (s.startsWith('/') && !s.startsWith('//')) return '';
+  try { return new URL(s.startsWith('//') ? 'https:' + s : s).hostname || ''; } catch { return ''; }
+}
+
+function extractGraphqlOp(postData) {
+  if (!postData) return '';
+  if (typeof postData === 'object') return String(postData.operationName || '').trim().slice(0, 64);
+  const s = String(postData);
+  const m = s.match(/"operationName"\s*:\s*"([^"]{1,64})"/);
+  if (m) return m[1];
+  const q = s.match(/\b(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]{0,63})/);
+  return q ? q[1] : '';
+}
+
+function normalizeSettleSig(url, method = 'GET', postData = '') {
+  const pathKey = String(url || '').split('?')[0].split('#')[0]
+    .replace(/\/[0-9a-f]{8}-[0-9a-f-]{27,}/gi, '/:uuid')
+    .replace(/\/\d+(?=\/|$)/g, '/:id');
+  const m = String(method || 'GET').toUpperCase();
+  const op = extractGraphqlOp(postData);
+  return op ? `${m} ${pathKey}::${op}` : `${m} ${pathKey}`;
+}
+
+function createFocusCusum(muMin = 0.8, threshold = 42.0) {
+  const ts = [0], ss = [0];
+  let t = 0, S = 0;
+  return {
+    update(z) {
+      if (!Number.isFinite(z)) return 0;
+      t++; S += z;
+      while (ts.length > 0 && ss[ts.length - 1] >= S) { ts.pop(); ss.pop(); }
+      while (ts.length >= 2) {
+        const i = ts.length - 2, m = ts.length - 1;
+        if ((ss[m] - ss[i]) / (ts[m] - ts[i]) >= (S - ss[m]) / (t - ts[m])) { ts.pop(); ss.pop(); }
+        else break;
+      }
+      ts.push(t); ss.push(S);
+      while (ts.length >= 2 && (2 * (ss[1] - ss[0]) / (ts[1] - ts[0])) <= muMin) { ts.shift(); ss.shift(); }
+      let best = 0;
+      for (let i = 0; i < ts.length - 1; i++) {
+        const dt = t - ts[i], ds = S - ss[i];
+        const mu = Math.max(muMin, ds / dt);
+        const v = ds * mu - 0.5 * dt * mu * mu;
+        if (v > best) best = v;
+      }
+      return best;
+    },
+    threshold,
+  };
+}
+
+function createSettleNoiseFilter({ longPollMs = 1200, minCount = 3, maxCv = 0.35, domAttrWindowMs = 400 } = {}) {
+  const history = new Map(), inflight = new Map(), recentDone = [];
+  const recompute = st => {
+    const recent = st.outcomes.slice(-4);
+    if (recent.length >= minCount && recent.every(g => !g) && st.gaps.length >= minCount - 1) {
+      const mean = st.gaps.reduce((a, b) => a + b, 0) / st.gaps.length;
+      if (mean > 0) {
+        const v = st.gaps.reduce((a, g) => a + (g - mean) ** 2, 0) / st.gaps.length;
+        st.isNoise = Math.sqrt(v) / mean <= maxCv;
+        return;
+      }
+    }
+    st.isNoise = false;
+  };
+  const flush = now => {
+    while (recentDone.length && now - recentDone[0].endMs > domAttrWindowMs) {
+      const item = recentDone.shift();
+      const st = history.get(item.sig);
+      if (st) { st.outcomes.push(item.gotDom); if (st.outcomes.length > 8) st.outcomes.shift(); recompute(st); }
+    }
+  };
+  return {
+    onRequest(id, url, now = Date.now(), method = 'GET', postData = '') {
+      flush(now);
+      const sig = normalizeSettleSig(url, method, postData);
+      let st = history.get(sig);
+      if (!st) { st = { lastStart: null, gaps: [], outcomes: [], isNoise: false }; history.set(sig, st); }
+      if (st.lastStart !== null && now > st.lastStart) { st.gaps.push(now - st.lastStart); if (st.gaps.length > 8) st.gaps.shift(); }
+      st.lastStart = now;
+      recompute(st);
+      inflight.set(id, { sig, startMs: now });
+      if (history.size > 200) history.delete(history.keys().next().value);
+    },
+    onFinish(id, now = Date.now()) {
+      const req = inflight.get(id);
+      if (req) { recentDone.push({ sig: req.sig, endMs: now, gotDom: false }); inflight.delete(id); }
+      flush(now);
+    },
+    onDomActivity(mutations, layoutDelta, now = Date.now()) {
+      if (mutations <= 0 && layoutDelta <= 0) return;
+      for (const item of recentDone) {
+        if (now - item.endMs <= domAttrWindowMs) {
+          item.gotDom = true;
+          const st = history.get(item.sig);
+          if (st) st.isNoise = false;
+        }
+      }
+    },
+    effectiveInflight(now = Date.now(), quietDom = true) {
+      flush(now);
+      let active = 0, filtered = 0;
+      for (const req of inflight.values()) {
+        const st = history.get(req.sig);
+        if ((st && st.isNoise) || (quietDom && now - req.startMs >= longPollMs)) filtered++;
+        else active++;
+      }
+      return { active, filtered };
+    },
+    reset() { history.clear(); inflight.clear(); recentDone.length = 0; },
+  };
 }
 
 async function page(tabId, operation, args = {}) {
   const frameId = args.frameId ?? 0;
   if (typeof chrome !== 'undefined' && chrome.tabs?.sendMessage) {
     try {
-      const fastResp = await chrome.tabs.sendMessage(tabId, { type: 'MAX_PAGE_OP', operation, args }, { frameId });
+      const fastResp = await chrome.tabs.sendMessage(tabId, { type: 'MAX_PAGE_OP', operation, args, domVersion: '3.0.5' }, { frameId });
       if (fastResp && fastResp.ok === true && 'result' in fastResp) {
         if (fastResp.result?.__maxError) throw Error(fastResp.result.__maxError);
         if (fastResp.result === undefined || fastResp.result === null) throw Error('Page operation did not return a result');
@@ -241,7 +399,7 @@ async function page(tabId, operation, args = {}) {
   let result = await chrome.scripting.executeScript({
     target,
     world: 'ISOLATED',
-    func: (op, a) => globalThis.__maxBrowserDomVersion === '3.0.3' && typeof globalThis.__maxBrowserPageOp === 'function'
+    func: (op, a) => globalThis.__maxBrowserDomVersion === '3.0.5' && typeof globalThis.__maxBrowserPageOp === 'function'
       ? globalThis.__maxBrowserPageOp(op, a)
       : { __maxNeedsInject: true },
     args: [operation, args],
@@ -270,17 +428,24 @@ function clearLeaseTimer(tabId) {
   }
 }
 
+function enqueueDebuggerOp(tabId, fn) {
+  const previous = debuggerQueues.get(tabId) || Promise.resolve();
+  const next = previous.catch(() => {}).then(fn);
+  debuggerQueues.set(tabId, next);
+  return next.finally(() => { if (debuggerQueues.get(tabId) === next) debuggerQueues.delete(tabId); });
+}
+
 async function releaseDebuggerLeases(clientId) {
   for (const [tabId, lease] of Array.from(debuggerLeases.entries())) {
     if (clientId && lease.clientId && lease.clientId !== clientId) continue;
-    clearLeaseTimer(tabId);
-    if (!hasPersistentDebugger(tabId)) {
-      await (debuggerQueues.get(tabId) || Promise.resolve()).catch(() => {}).then(async () => {
-        if (!hasPersistentDebugger(tabId)) {
-          try { await chrome.debugger.detach({ tabId }); } catch {}
-        }
-      });
-    }
+    await enqueueDebuggerOp(tabId, async () => {
+      const cur = debuggerLeases.get(tabId);
+      if (!cur || (clientId && cur.clientId && cur.clientId !== clientId)) return;
+      clearLeaseTimer(tabId);
+      if (!hasPersistentDebugger(tabId)) {
+        try { await chrome.debugger.detach({ tabId }); } catch {}
+      }
+    });
   }
 }
 
@@ -296,7 +461,7 @@ async function withDebugger(tabId, callback, keepAttached = false, opts = {}) {
         if (!live) {
           existing = false;
           const ds = diagnosticSessions.get(tabId);
-          if (ds) { ds.attached = false; ds.inflight.clear(); }
+          if (ds) { ds.attached = false; ds.inflight.clear(); ds.noiseFilter?.reset(); }
           const es = emulationSessions.get(tabId);
           if (es) es.attached = false;
           const ms = mockSessions.get(tabId);
@@ -332,15 +497,17 @@ async function withDebugger(tabId, callback, keepAttached = false, opts = {}) {
         const prevLease = debuggerLeases.get(tabId);
         if (prevLease) clearTimeout(prevLease.timer);
         const timer = setTimeout(() => {
-          const cur = debuggerLeases.get(tabId);
-          if (cur?.timer === timer) {
-            debuggerLeases.delete(tabId);
-            if (!hasPersistentDebugger(tabId)) {
-              chrome.debugger.detach(target).catch(() => {});
+          enqueueDebuggerOp(tabId, async () => {
+            const cur = debuggerLeases.get(tabId);
+            if (cur?.timer === timer) {
+              debuggerLeases.delete(tabId);
+              if (!hasPersistentDebugger(tabId)) {
+                try { await chrome.debugger.detach(target); } catch {}
+              }
             }
-          }
+          }).catch(() => {});
         }, leaseMs);
-        debuggerLeases.set(tabId, { attached: true, clientId: opts.clientId || 'default', timer });
+        debuggerLeases.set(tabId, { attached: true, clientId: opts.clientId || 'default', frameEpoch: getFrameEpoch(tabId, 0), timer });
       } else if (!keepAttached || !success) {
         clearLeaseTimer(tabId);
         if ((!existing || hadDialogAttach) && !hasPersistentDebugger(tabId)) {
@@ -594,6 +761,7 @@ chrome.tabs.onRemoved.addListener(async tabId => {
   if (typeof dialogPolicies !== 'undefined') dialogPolicies.delete(tabId);
   if (typeof lastAutoDialogs !== 'undefined') lastAutoDialogs.delete(tabId);
   if (typeof networkWaiters !== 'undefined') networkWaiters.delete(tabId);
+  if (typeof lastScreenshotHashes !== 'undefined') lastScreenshotHashes.delete(tabId);
   coordinateContexts.delete(tabId);
   clearLeaseTimer(tabId);
   diagnosticSessions.delete(tabId);
@@ -668,6 +836,66 @@ async function waitPage(tabId, a) {
       }, timeoutMs);
     });
   }
+  if (a.state === 'settled') {
+    const startMs = Date.now();
+    const tickMs = 25;
+    const minObserveMs = a.idleMs === 0 ? 0 : 75;
+    const settleThreshold = a.idleMs !== undefined ? Math.max(1, Math.round(42 * a.idleMs / 325)) : 42;
+    const session = diagnosticSessions.get(tabId);
+    if (!session?.attached) {
+      do {
+        const tab = await chrome.tabs.get(tabId);
+        if (a.urlIncludes && !tab.url?.includes(a.urlIncludes)) { await sleep(tickMs); continue; }
+        const left = Math.max(50, end - Date.now());
+        try {
+          const q = await page(tabId, 'observe_quiet', { ...a, quietMs: Math.max(50, a.idleMs ?? 325), timeoutMs: left });
+          return { verified: true, state: 'settled', url: tab.url, settleReason: 'settled_dom_only', elapsedMs: Date.now() - startMs, domMutations: q?.mutations ?? 0 };
+        } catch (e) {
+          if (Date.now() >= end) throw e;
+          await sleep(tickMs);
+        }
+      } while (Date.now() < end);
+      throw Error('Timed out waiting for page settled');
+    }
+    const quiet = createFocusCusum(0.8, settleThreshold);
+    const active = createFocusCusum(0.8, 6.0);
+    const nf = session.noiseFilter || (session.noiseFilter = createSettleNoiseFilter());
+    let sawActivity = false, totalMut = 0, firstProbe = true, lastFiltered = 0;
+    do {
+      const now = Date.now();
+      const tab = await chrome.tabs.get(tabId);
+      if (a.urlIncludes && !tab.url?.includes(a.urlIncludes)) { await sleep(tickMs); continue; }
+      let mut = 0, lay = 0;
+      try {
+        const pr = await page(tabId, 'settle_probe', { ...a, reset: firstProbe });
+        firstProbe = false;
+        mut = Number(pr?.mutations) || 0;
+        lay = Number(pr?.layoutDelta) || 0;
+      } catch {}
+      totalMut += mut;
+      const quietDom = mut === 0 && lay === 0;
+      if (!quietDom) nf.onDomActivity(mut, lay, now);
+      const infl = nf.effectiveInflight(now, quietDom);
+      lastFiltered = infl.filtered;
+      const act = 0.7 * Math.log1p(mut) + 0.85 * Math.log1p(lay) + 1.25 * Math.log1p(infl.active);
+      if (active.update((act - 0.325) / 0.25) >= 6.0 || act > 0.65) sawActivity = true;
+      const qStat = quiet.update((0.65 - act) / 0.25);
+      if (now - startMs >= minObserveMs && infl.active === 0 && qStat >= settleThreshold) {
+        return {
+          verified: true,
+          state: 'settled',
+          url: tab.url,
+          settleReason: sawActivity ? 'focus_settled_after_activity' : 'focus_settled_idle',
+          elapsedMs: now - startMs,
+          filteredInflight: infl.filtered,
+          effectiveInflight: infl.active,
+          domMutations: totalMut,
+        };
+      }
+      await sleep(tickMs);
+    } while (Date.now() < end);
+    throw Error(`Timed out waiting for page settled (filteredInflight=${lastFiltered}, domMutations=${totalMut})`);
+  }
   do {
     const tab = await chrome.tabs.get(tabId);
     if (a.urlIncludes && !tab.url?.includes(a.urlIncludes)) { await sleep(80); continue; }
@@ -690,13 +918,28 @@ function record(session, type, event) {
   return item;
 }
 
+const _REDACT_TOK_PFX = new RegExp('\\b(?:' + ['gh'+'p_','gh'+'o_','github_'+'pat_','sk'+'-(?:proj|live|test|ant)-','AI'+'za','AK'+'IA','xox'+'[baprs]-','glp'+'at-'].join('|') + ')[A-Za-z0-9_-]{8,}\\b', 'g');
+const _REDACT_KEY_RX = /("(?:password|passwd|pwd|token|access_?token|refresh_?token|id_?token|secret|secret_?token|auth_?token|api_?token|client_?secret|private_?key|api_?key|signing_?key|access_?key|webhook_?key|authorization|jwt|session_?id|csrf_?token|cookie|set-cookie|x-api-key|x-auth-token)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi;
+const _REDACT_FORM_RX = /((?:^|[&;\s])(?:password|passwd|pwd|token|access_?token|refresh_?token|id_?token|secret|secret_?token|auth_?token|api_?token|client_?secret|private_?key|api_?key|signing_?key|authorization|jwt|session_?id|csrf_?token)=)[^&;\s]*/gi;
+const _REDACT_HDR_RX = /^(\s*(?:set-cookie|cookie|authorization|proxy-authorization|x-api-key|x-auth-token|x-csrf-token|x-session-token|token)\s*:\s*)[^\r\n]+/gim;
+const _REDACT_CTX_RX = /(\b(?:secret|token|apikey|api_key|auth|passwd|password|credential|session|sid|private|signing_key|access_key|client_key|webhook_key|opaque)[_a-z0-9]*["']?\s*[:=]\s*["']?)([A-Za-z0-9+/=_-]{16,})/gi;
+const _REDACT_WHITELIST_RX = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?:f\d+)?e\d+|(?:main|vendor|runtime|chunk|app)[.-][0-9a-zA-Z]{8,}(?:\.js|\.css)?)$/i;
+
 function redactBody(raw, maxChars = 8192) {
   if (raw === undefined || raw === null) return raw;
   let s = String(raw)
-    .replace(/("(?:password|passwd|pwd|token|access_?token|refresh_?token|id_?token|secret|secret_?token|auth_?token|client_?secret|private_?key|api_?key|authorization|jwt|session_?id|csrf_?token|cookie)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi, '$1"[redacted]"')
-    .replace(/((?:^|&)(?:password|passwd|pwd|token|access_?token|refresh_?token|id_?token|secret|secret_?token|auth_?token|client_?secret|private_?key|api_?key|authorization|jwt|session_?id|csrf_?token)=)[^&]*/gi, '$1[redacted]')
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
-    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g, '[redacted-jwt]');
+    .replace(_REDACT_KEY_RX, '$1"[redacted]"')
+    .replace(_REDACT_HDR_RX, '$1[redacted]')
+    .replace(_REDACT_FORM_RX, '$1[redacted]')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b/g, '[redacted-jwt]')
+    .replace(_REDACT_TOK_PFX, '[redacted-token]')
+    .replace(_REDACT_CTX_RX, (full, pfx, val) => {
+      if (_REDACT_WHITELIST_RX.test(val)) return full;
+      if (val.includes('/') || /\.(?:js|css|map|png|svg|woff2?)$/i.test(val)) return full;
+      const classes = (/[a-z]/.test(val) ? 1 : 0) + (/[A-Z]/.test(val) ? 1 : 0) + (/[0-9]/.test(val) ? 1 : 0);
+      return classes >= 2 ? pfx + '[redacted]' : full;
+    });
   return s.length > maxChars ? s.slice(0, maxChars) + '\n...[truncated]' : s;
 }
 
@@ -714,32 +957,172 @@ function utf8ToBase64(str) {
 function computeSnapshotDiff(prevLines, currLines) {
   const stripRef = line => line.replace(/\s+\[[^\]]+\]/, '');
   const indentOf = line => line.length - line.trimStart().length;
-  const prevCounts = new Map();
-  for (const l of prevLines) {
-    const k = stripRef(l);
-    prevCounts.set(k, (prevCounts.get(k) || 0) + 1);
+  const fnv = (h, s) => {
+    let x = h >>> 0;
+    for (let i = 0; i < s.length; i++) {
+      x ^= s.charCodeAt(i);
+      x = Math.imul(x, 0x01000193) >>> 0;
+    }
+    return x;
+  };
+  const parseEntries = lines => {
+    const out = [];
+    const stack = [];
+    const siblingCounts = new Map();
+    const dupCounts = new Map();
+    let merkle = 0x811c9dc5;
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i];
+      const norm = stripRef(raw);
+      const trim = norm.trim();
+      const ind = indentOf(raw);
+      while (stack.length && stack[stack.length - 1].ind >= ind) stack.pop();
+      const parentHash = stack.length ? stack[stack.length - 1].pathHash : 0x811c9dc5;
+      const parentLabel = stack.length ? stack[stack.length - 1].label : '';
+      const roleMatch = trim.match(/^([a-z0-9_-]+)/i);
+      const role = roleMatch ? roleMatch[1].toLowerCase() : '';
+      const labelMatch = trim.match(/^[a-z0-9_-]+\s+"((?:\\.|[^"\\])*)"/i);
+      const label = labelMatch ? labelMatch[1] : '';
+      const sibKey = `${parentHash}:${role}`;
+      const sibIdx = siblingCounts.get(sibKey) || 0;
+      siblingCounts.set(sibKey, sibIdx + 1);
+      const dupKey = `${parentHash}\0${trim}`;
+      const dupIdx = dupCounts.get(dupKey) || 0;
+      dupCounts.set(dupKey, dupIdx + 1);
+      const pathHash = dupIdx === 0
+        ? fnv(fnv(parentHash, '\x1f'), trim)
+        : fnv(fnv(fnv(parentHash, '\x1f'), trim), `\x1e${dupIdx}`);
+      const fullKey = `${parentHash}\0${norm}`;
+      const slotKey = label ? `${parentHash}\0${role}\0${label}` : '';
+      merkle = fnv(fnv(merkle, '\n'), norm);
+      out.push({ idx: i, raw, norm, trim, ind, role, label, parentHash, parentLabel, pathHash, fullKey, slotKey, sibIdx, matched: false });
+      stack.push({ ind, pathHash, label });
+    }
+    return { entries: out, hash: (merkle >>> 0).toString(16).padStart(8, '0') };
+  };
+
+  const prev = parseEntries(prevLines);
+  const curr = parseEntries(currLines);
+  if (prev.hash === curr.hash && prev.entries.length === curr.entries.length && prev.entries.every((e, i) => e.norm === curr.entries[i].norm)) {
+    return {
+      addedCount: 0,
+      removedCount: 0,
+      modifiedCount: 0,
+      reorderedCount: 0,
+      unchangedCount: curr.entries.length,
+      merkleChanged: false,
+      prevHash: prev.hash,
+      currHash: curr.hash,
+      diffBytes: 0,
+      fullBytes: 0,
+      mdlFallbackToFull: false,
+      lines: [],
+    };
   }
-  const currCounts = new Map();
-  for (const l of currLines) {
-    const k = stripRef(l);
-    currCounts.set(k, (currCounts.get(k) || 0) + 1);
+
+  // Pass 1: exact content + Merkle parent match
+  const prevByFull = new Map();
+  for (const e of prev.entries) {
+    let q = prevByFull.get(e.fullKey);
+    if (!q) { q = []; prevByFull.set(e.fullKey, q); }
+    q.push(e);
   }
-  const stack = [];
-  const seenCurr = new Map();
-  const added = [];
+  const matchedPairs = [];
   let unchangedCount = 0;
-  let lastCtxHeader = null;
-  for (const l of currLines) {
-    const ind = indentOf(l);
-    while (stack.length && stack[stack.length - 1].indent >= ind) stack.pop();
-    const k = stripRef(l);
-    const nth = (seenCurr.get(k) || 0) + 1;
-    seenCurr.set(k, nth);
-    const isUnchanged = nth <= (prevCounts.get(k) || 0);
-    if (isUnchanged) {
+  for (const c of curr.entries) {
+    const q = prevByFull.get(c.fullKey);
+    if (q && q.length) {
+      const p = q.shift();
+      p.matched = true;
+      c.matched = true;
+      c.matchPrevIdx = p.idx;
       unchangedCount++;
-    } else {
-      if (ind > 0 && stack.length) {
+      matchedPairs.push([p.idx, c.idx, c]);
+    }
+  }
+
+  // Detect reorders among unchanged nodes via O(n log n) LIS on prev indices
+  const lisTails = [];
+  const lisPos = new Int32Array(matchedPairs.length);
+  for (let i = 0; i < matchedPairs.length; i++) {
+    const v = matchedPairs[i][0];
+    let lo = 0, hi = lisTails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (lisTails[mid] < v) lo = mid + 1;
+      else hi = mid;
+    }
+    lisTails[lo] = v;
+    lisPos[i] = lo;
+  }
+  let need = lisTails.length - 1;
+  const inLis = new Set();
+  for (let i = matchedPairs.length - 1; i >= 0 && need >= 0; i--) {
+    if (lisPos[i] === need) { inLis.add(i); need--; }
+  }
+  const reordered = [];
+  for (let i = 0; i < matchedPairs.length; i++) {
+    if (!inLis.has(i)) reordered.push(matchedPairs[i]);
+  }
+
+  // Pass 2: in-place modifications (~) under same parent + role + label (e.g. value/checked/disabled change)
+  const prevBySlot = new Map();
+  for (const e of prev.entries) {
+    if (e.matched || !e.slotKey) continue;
+    let q = prevBySlot.get(e.slotKey);
+    if (!q) { q = []; prevBySlot.set(e.slotKey, q); }
+    q.push(e);
+  }
+  const modified = [];
+  for (const c of curr.entries) {
+    if (c.matched || !c.slotKey) continue;
+    const q = prevBySlot.get(c.slotKey);
+    if (q && q.length) {
+      const p = q.shift();
+      p.matched = true;
+      c.matched = true;
+      modified.push([p, c]);
+    }
+  }
+
+  // Pass 3: 1-to-1 unique unpaired slot under same parent + role + sibling index (e.g. counter/status text edit)
+  const prevByPos = new Map();
+  const prevRoleCount = new Map();
+  for (const e of prev.entries) {
+    if (e.matched || !e.role) continue;
+    prevByPos.set(`${e.parentHash}\0${e.role}\0${e.sibIdx}`, e);
+    const rk = `${e.parentHash}\0${e.role}`;
+    prevRoleCount.set(rk, (prevRoleCount.get(rk) || 0) + 1);
+  }
+  const currRoleCount = new Map();
+  for (const c of curr.entries) {
+    if (c.matched || !c.role) continue;
+    const rk = `${c.parentHash}\0${c.role}`;
+    currRoleCount.set(rk, (currRoleCount.get(rk) || 0) + 1);
+  }
+  for (const c of curr.entries) {
+    if (c.matched || !c.role) continue;
+    const p = prevByPos.get(`${c.parentHash}\0${c.role}\0${c.sibIdx}`);
+    const rk = `${c.parentHash}\0${c.role}`;
+    if (p && !p.matched && prevRoleCount.get(rk) === 1 && currRoleCount.get(rk) === 1 && (p.label || c.label)) {
+      p.matched = true;
+      c.matched = true;
+      modified.push([p, c]);
+    }
+  }
+
+  const removed = [];
+  for (const p of prev.entries) {
+    if (!p.matched) removed.push('- ' + p.raw);
+  }
+
+  const added = [];
+  const stack = [];
+  let lastCtxHeader = null;
+  for (const c of curr.entries) {
+    while (stack.length && stack[stack.length - 1].ind >= c.ind) stack.pop();
+    if (!c.matched) {
+      if (c.ind > 0 && stack.length) {
         const parent = stack[stack.length - 1];
         const ctxHeader = `@@ in ${parent.label}`;
         if (parent.unchanged && ctxHeader !== lastCtxHeader) {
@@ -749,32 +1132,73 @@ function computeSnapshotDiff(prevLines, currLines) {
       } else {
         lastCtxHeader = null;
       }
-      added.push('+ ' + l);
+      added.push('+ ' + c.raw);
     }
-    stack.push({ indent: ind, label: k.trim(), unchanged: isUnchanged });
+    stack.push({ ind: c.ind, label: c.trim, unchanged: c.matched });
   }
-  const seenPrev = new Map();
-  const removed = [];
-  for (const l of prevLines) {
-    const k = stripRef(l);
-    const nth = (seenPrev.get(k) || 0) + 1;
-    seenPrev.set(k, nth);
-    if (nth > (currCounts.get(k) || 0)) removed.push('- ' + l);
+
+  const modLines = modified.map(([p, c]) => `~ ${p.trim} -> ${c.trim}`);
+  const reorderLines = [];
+  if (reordered.length > 0 && reordered.length <= 6) {
+    for (const [pIdx, cIdx, c] of reordered) reorderLines.push(`^ reorder ${c.trim} (#${pIdx}->#${cIdx})`);
+  } else if (reordered.length > 6) {
+    reorderLines.push(`^ reorder [${reordered.length} items moved]`);
   }
+
   const addedCount = added.filter(x => x.startsWith('+ ')).length;
-  return { addedCount, removedCount: removed.length, unchangedCount, lines: [...removed, ...added] };
+  const outLines = [...removed, ...modLines, ...reorderLines, ...added];
+  let diffBytes = outLines.length ? outLines.length - 1 : 0;
+  for (let i = 0; i < outLines.length; i++) diffBytes += outLines[i].length;
+  let fullBytes = currLines.length ? currLines.length - 1 : 0;
+  for (let i = 0; i < currLines.length; i++) fullBytes += currLines[i].length;
+  return {
+    addedCount,
+    removedCount: removed.length,
+    modifiedCount: modified.length,
+    reorderedCount: reordered.length,
+    unchangedCount,
+    merkleChanged: true,
+    prevHash: prev.hash,
+    currHash: curr.hash,
+    diffBytes,
+    fullBytes,
+    mdlFallbackToFull: outLines.length > 0 && currLines.length >= 6 && diffBytes >= fullBytes,
+    lines: outLines,
+  };
 }
 
 chrome.debugger.onEvent.addListener((source, method, p) => {
   if (method === 'Target.attachedToTarget') {
     const children = childSessions.get(source.tabId) || new Map();
-    children.set(p.sessionId, { parent: source.sessionId });
+    children.set(p.sessionId, { parent: source.sessionId, targetId: p.targetInfo?.targetId || p.sessionId });
     childSessions.set(source.tabId, children);
     chrome.debugger.sendCommand({ tabId: source.tabId, sessionId: p.sessionId }, 'Target.setAutoAttach',
       { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: 'iframe', exclude: false }] }).catch(() => {});
     return;
   }
-  if (method === 'Target.detachedFromTarget') { childSessions.get(source.tabId)?.delete(p.sessionId); return; }
+  if (method === 'Target.detachedFromTarget') {
+    childSessions.get(source.tabId)?.delete(p.sessionId);
+    const ft = frameTargets.get(source.tabId);
+    if (ft) {
+      for (const [fid, info] of Array.from(ft.entries())) {
+        if (info.sessionId === p.sessionId) {
+          ft.delete(fid);
+          bumpFrameEpoch(source.tabId, fid);
+        }
+      }
+    }
+    return;
+  }
+  if (method === 'Page.frameNavigated') {
+    const fid = (!p.frame?.parentId || p.type === 'BackForwardCacheRestore') ? 0 : p.frame.id;
+    bumpFrameEpoch(source.tabId, fid);
+    return;
+  }
+  if (method === 'Page.frameDetached' && p.frameId !== undefined) {
+    bumpFrameEpoch(source.tabId, p.frameId);
+    frameTargets.get(source.tabId)?.delete(p.frameId);
+    return;
+  }
   if (method === 'Page.javascriptDialogOpening') {
     const dlgInfo = { type: p.type, message: p.message, defaultPrompt: p.defaultPrompt, url: redactUrl(p.url), timestamp: Date.now() };
     if (typeof tryAutoHandleDialog === 'function' && tryAutoHandleDialog(source.tabId, dlgInfo)) {
@@ -902,6 +1326,7 @@ chrome.debugger.onEvent.addListener((source, method, p) => {
         session.pendingBodies?.clear();
         session.requestUrls?.clear();
         session.wsUrls?.clear();
+        session.noiseFilter?.reset();
       }
       if (host) session.domain = host;
     }
@@ -918,10 +1343,13 @@ chrome.debugger.onEvent.addListener((source, method, p) => {
       session.pendingBodies?.clear();
       session.requestUrls?.clear();
       session.wsUrls?.clear();
+      session.noiseFilter?.reset();
     }
     if (isMainDoc && host && !session.domain) session.domain = host;
+    const nowNet = Date.now();
     session.inflight.add(p.requestId);
-    session.lastNetwork = Date.now();
+    session.lastNetwork = nowNet;
+    session.noiseFilter?.onRequest(p.requestId, p.request?.url, nowNet, p.request?.method, p.request?.postData);
     const cleanUrl = redactUrl(p.request.url);
     if (session.requestUrls) {
       session.requestUrls.set(p.requestId, cleanUrl);
@@ -946,8 +1374,10 @@ chrome.debugger.onEvent.addListener((source, method, p) => {
     }
     if (typeof notifyNetworkWaiters === 'function') notifyNetworkWaiters(source.tabId, 'response', entry);
   } else if (method === 'Network.loadingFailed' || method === 'Network.loadingFinished') {
+    const nowNet = Date.now();
     session.inflight.delete(p.requestId);
-    session.lastNetwork = Date.now();
+    session.lastNetwork = nowNet;
+    session.noiseFilter?.onFinish(p.requestId, nowNet);
     const reqUrl = session.requestUrls?.get(p.requestId);
     const isFailed = method.endsWith('Failed');
     const entry = record(session, 'network', {
@@ -1022,12 +1452,20 @@ chrome.debugger.onEvent.addListener((source, method, p) => {
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   childSessions.delete(source.tabId);
+  frameEpochs.delete(source.tabId);
+  frameTargets.delete(source.tabId);
   openDialogs.delete(source.tabId);
   dialogAttachedTabs.delete(source.tabId);
+  const dw = dialogWaiters.get(source.tabId);
+  if (dw) {
+    for (const resolve of dw) { try { resolve({ jsDialogClosed: false, detached: true, reason }); } catch {} }
+    dw.clear();
+  }
   dialogWaiters.delete(source.tabId);
+  if (typeof failNetworkWaiters === 'function') failNetworkWaiters(source.tabId, reason);
   clearLeaseTimer(source.tabId);
   const session = diagnosticSessions.get(source.tabId);
-  if (session) { session.attached = false; session.detachReason = reason; session.inflight.clear(); }
+  if (session) { session.attached = false; session.detachReason = reason; session.inflight.clear(); session.noiseFilter?.reset(); }
   const emu = emulationSessions.get(source.tabId);
   if (emu) emu.attached = false;
   const mock = mockSessions.get(source.tabId);
@@ -1249,6 +1687,7 @@ async function startDiagnosticsSession(tabId, maxEntries = 300, captureBodies = 
       bodyPromises: new Set(),
       requestUrls: new Map(),
       wsUrls: new Map(),
+      noiseFilter: createSettleNoiseFilter(),
       captureBodies: !!captureBodies,
       maxBodyChars: Math.min(65536, Math.max(256, maxBodyChars)),
       lastNetwork: Date.now(),
@@ -1304,7 +1743,7 @@ async function executeAdvanced(name, a, meta = {}) {
 
   if (name === 'browser_status') {
     return {
-      version: chrome.runtime?.getManifest?.()?.version || '3.0.3',
+      version: chrome.runtime?.getManifest?.()?.version || '3.0.5',
       connected: !!port,
       lastConnectionError: connectionError || null,
       controlledTabs: Array.from(highlightTabs),
@@ -1362,6 +1801,20 @@ async function executeAdvanced(name, a, meta = {}) {
       if (a.diff) {
         if (!prev) return { ...res, diff: false, note: 'No previous snapshot; returning full tree' };
         const d = computeSnapshotDiff(prev.lines, currLines);
+        if (d.mdlFallbackToFull) {
+          return {
+            ...res,
+            diff: false,
+            diffFallback: 'mdl-cheaper-full',
+            ...(prev.url !== res.url ? { navigatedFrom: prev.url } : {}),
+            addedCount: d.addedCount,
+            removedCount: d.removedCount,
+            modifiedCount: d.modifiedCount || 0,
+            reorderedCount: d.reorderedCount || 0,
+            unchangedCount: d.unchangedCount,
+            merkleChanged: d.merkleChanged,
+          };
+        }
         return {
           title: res.title,
           url: res.url,
@@ -1371,7 +1824,10 @@ async function executeAdvanced(name, a, meta = {}) {
           ...(prev.url !== res.url ? { navigatedFrom: prev.url } : {}),
           addedCount: d.addedCount,
           removedCount: d.removedCount,
+          modifiedCount: d.modifiedCount || 0,
+          reorderedCount: d.reorderedCount || 0,
           unchangedCount: d.unchangedCount,
+          merkleChanged: d.merkleChanged,
           tree: d.lines.join('\n') || '(no changes)',
         };
       }
@@ -2139,6 +2595,28 @@ async function executeAdvanced(name, a, meta = {}) {
         const estW = clip ? Math.round(clip.width * (a.scale ?? 1)) : (vpMetrics ? Math.round(vpMetrics.width * (vpMetrics.devicePixelRatio || 1)) : null);
         const estH = clip ? Math.round(clip.height * (a.scale ?? 1)) : (vpMetrics ? Math.round(vpMetrics.height * (vpMetrics.devicePixelRatio || 1)) : null);
         const knownDims = (estW && estH) ? { width: estW, height: estH } : null;
+        let rawHash = null;
+        if (a.dedupe && typeof lastScreenshotHashes !== 'undefined') {
+          rawHash = typeof sha256BufferHex === 'function'
+            ? await sha256BufferHex(r.data)
+            : (typeof fastHashString === 'function' ? fastHashString(r.data) : null);
+          if (rawHash) {
+            const prevHash = lastScreenshotHashes.get(a.tabId);
+            lastScreenshotHashes.set(a.tabId, rawHash);
+            if (prevHash && prevHash === rawHash) {
+              return {
+                unchanged: true,
+                hash: rawHash,
+                hashAlgo: typeof sha256BufferHex === 'function' ? (typeof Uint8Array.fromBase64 === 'function' ? 'sha256-raw' : 'sha256-b64') : 'fnv1a-full',
+                width: knownDims?.width,
+                height: knownDims?.height,
+                mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+                ...(annotations ? { annotations } : {}),
+                ...(gridMeta ? { grid: gridMeta } : {}),
+              };
+            }
+          }
+        }
         const fitted = await fitScreenshotPayload(r.data, format === 'jpeg' ? 'image/jpeg' : 'image/png', maxImgBytes, presetCfg.maxDimension, presetCfg.quality / 100, knownDims);
         if (!a.fullPage && !hasTarget && vpMetrics) {
           const ctxClip = clipSpace || { x: 0, y: 0, width: vpMetrics.width, height: vpMetrics.height };
@@ -2158,22 +2636,9 @@ async function executeAdvanced(name, a, meta = {}) {
         if (clampedMeta) Object.assign(fitted, clampedMeta);
         if (annotations) fitted.annotations = annotations;
         if (gridMeta) fitted.grid = gridMeta;
-        if (a.dedupe && typeof fastHashString === 'function' && typeof lastScreenshotHashes !== 'undefined') {
-          const hash = fastHashString(fitted.image);
-          const prevHash = lastScreenshotHashes.get(a.tabId);
-          lastScreenshotHashes.set(a.tabId, hash);
-          if (prevHash && prevHash === hash) {
-            return {
-              unchanged: true,
-              hash,
-              width: fitted.width,
-              height: fitted.height,
-              mimeType: fitted.mimeType,
-              ...(annotations ? { annotations } : {}),
-              ...(gridMeta ? { grid: gridMeta } : {}),
-            };
-          }
-          fitted.hash = hash;
+        if (rawHash) {
+          fitted.hash = rawHash;
+          fitted.hashAlgo = typeof sha256BufferHex === 'function' ? (typeof Uint8Array.fromBase64 === 'function' ? 'sha256-raw' : 'sha256-b64') : 'fnv1a-full';
         }
         return fitted;
       };
