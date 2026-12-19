@@ -383,7 +383,7 @@ async function page(tabId, operation, args = {}) {
   const frameId = args.frameId ?? 0;
   if (typeof chrome !== 'undefined' && chrome.tabs?.sendMessage) {
     try {
-      const fastResp = await chrome.tabs.sendMessage(tabId, { type: 'MAX_PAGE_OP', operation, args, domVersion: '3.0.3' }, { frameId });
+      const fastResp = await chrome.tabs.sendMessage(tabId, { type: 'MAX_PAGE_OP', operation, args, domVersion: '3.0.5' }, { frameId });
       if (fastResp && fastResp.ok === true && 'result' in fastResp) {
         if (fastResp.result?.__maxError) throw Error(fastResp.result.__maxError);
         if (fastResp.result === undefined || fastResp.result === null) throw Error('Page operation did not return a result');
@@ -399,7 +399,7 @@ async function page(tabId, operation, args = {}) {
   let result = await chrome.scripting.executeScript({
     target,
     world: 'ISOLATED',
-    func: (op, a) => globalThis.__maxBrowserDomVersion === '3.0.3' && typeof globalThis.__maxBrowserPageOp === 'function'
+    func: (op, a) => globalThis.__maxBrowserDomVersion === '3.0.5' && typeof globalThis.__maxBrowserPageOp === 'function'
       ? globalThis.__maxBrowserPageOp(op, a)
       : { __maxNeedsInject: true },
     args: [operation, args],
@@ -1743,7 +1743,7 @@ async function executeAdvanced(name, a, meta = {}) {
 
   if (name === 'browser_status') {
     return {
-      version: chrome.runtime?.getManifest?.()?.version || '3.0.3',
+      version: chrome.runtime?.getManifest?.()?.version || '3.0.5',
       connected: !!port,
       lastConnectionError: connectionError || null,
       controlledTabs: Array.from(highlightTabs),

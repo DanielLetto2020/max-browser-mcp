@@ -806,7 +806,7 @@ async function executeV3(name, a, meta = {}) {
       count: sliced.length,
       log: {
         version: '1.2',
-        creator: { name: 'Max Browser', version: chrome.runtime?.getManifest?.()?.version || '3.0.3' },
+        creator: { name: 'Max Browser', version: chrome.runtime?.getManifest?.()?.version || '3.0.5' },
         entries: sliced,
       },
     };

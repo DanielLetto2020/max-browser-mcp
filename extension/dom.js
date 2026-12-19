@@ -3495,5 +3495,5 @@ async function pageOperation(operation, a = {}) {
 }
 if (typeof document !== 'undefined') {
   globalThis.__maxBrowserPageOp = pageOperation;
-  globalThis.__maxBrowserDomVersion = '3.0.3';
+  globalThis.__maxBrowserDomVersion = '3.0.5';
 }
