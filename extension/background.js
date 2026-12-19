@@ -80,17 +80,35 @@ function splitUtf8Chunks(str,maxChunkBytes=800000){
   return chunks;
 }
 
-function postResponseChunked(current,id,result){
-  const encoded=JSON.stringify({id,result});
+const swOutboundQueue=[];
+const inFlightMessages=new Map();
+const MAX_OUTBOUND_QUEUE=64;
+
+function flushOutboundQueue(targetPort){
+  while(swOutboundQueue.length&&targetPort){
+    const item=swOutboundQueue.shift();
+    try{targetPort.postMessage(item);}catch{swOutboundQueue.unshift(item);break;}
+  }
+}
+
+function enqueueOutbound(msg){
+  if(swOutboundQueue.length>=MAX_OUTBOUND_QUEUE)swOutboundQueue.shift();
+  swOutboundQueue.push(msg);
+}
+
+function postResponseChunked(current,id,result,epoch){
+  const envelope=epoch!==undefined?{id,epoch,result}:{id,result};
+  const encoded=JSON.stringify(envelope);
   const byteLen=new TextEncoder().encode(encoded).length;
   if(byteLen<=900000){
-    current.postMessage({id,result});
+    if(current){current.postMessage(envelope);}else{enqueueOutbound(envelope);}
     return;
   }
   if(byteLen>32*1024*1024)throw Error('Response too large (>32MB); reduce limit or screenshot size');
   const chunks=splitUtf8Chunks(encoded,800000);
   for(let i=0;i<chunks.length;i++){
-    current.postMessage({id,__chunk:i,__total:chunks.length,data:chunks[i]});
+    const part={id,__chunk:i,__total:chunks.length,data:chunks[i],...(epoch!==undefined?{epoch}:{})};
+    if(current){current.postMessage(part);}else{enqueueOutbound(part);}
   }
 }
 
@@ -98,22 +116,30 @@ function connect(){
   if(port)return;
   try{
     const current=chrome.runtime.connectNative('local.max.browser');port=current;
+    flushOutboundQueue(current);
     current.onDisconnect.addListener(()=>{
       connectionError=chrome.runtime.lastError?.message||'Native host disconnected';
       if(port===current)port=null;
+      inFlightMessages.clear();
       chrome.action.setBadgeText({text:'!'}).catch(()=>{});
       if(typeof hideAllActiveIndicators==='function')hideAllActiveIndicators().catch(()=>{});
       scheduleReconnect();
     });
     current.onMessage.addListener(async m=>{
+      if(m?.id!==undefined)inFlightMessages.set(m.id,{epoch:m.epoch,name:m.name,startedAt:Date.now()});
       try{
         const meta=m.meta||{};
         if(m.clientId&&!meta.clientId)meta.clientId=m.clientId;
         const result=await execute(m.name,m.arguments||{},meta);
-        postResponseChunked(current,m.id,result);
+        postResponseChunked(port===current?current:null,m.id,result,m.epoch);
         connectionError='';reconnectDelay=500;
         chrome.action.setBadgeText({text:''}).catch(()=>{});
-      }catch(e){try{current.postMessage({id:m.id,error:String(e.message||e)});}catch{}}
+      }catch(e){
+        const errPayload={id:m.id,error:String(e.message||e),...(m.epoch!==undefined?{epoch:m.epoch}:{})};
+        try{if(port===current){current.postMessage(errPayload);}else{enqueueOutbound(errPayload);}}catch{}
+      }finally{
+        if(m?.id!==undefined)inFlightMessages.delete(m.id);
+      }
     });
   }catch(e){port=null;connectionError=e.message;scheduleReconnect();}
 }
@@ -155,9 +181,9 @@ async function execute(name,a,meta={}){
   if(typeof touchClientActivity==='function')touchClientActivity(clientId);
   let args=(a.tabId===undefined&&TAB_SCOPED_TOOLS.has(name))?{...a,tabId:await resolveTabId(undefined,clientId,a.tab)}:(a.tab&&a.tabId===undefined?{...a}:a);
   if(typeof checkSafetyPolicy==='function'){
-    const urlCheckTools=new Set(['navigate','responsive_workspace','tabs_create','download_start','cookies_list','cookies_set','cookies_delete','session_state']);
+    const urlCheckTools=new Set(['navigate','responsive_workspace','tabs_create','download_start','cookies_list','cookies_set','cookies_delete','session_state','page_fetch']);
     const extraUrl=urlCheckTools.has(name)?(args.url||(args.domain?'https://'+String(args.domain).replace(/^\./,'')+'/':null)):null;
-    await checkSafetyPolicy(name,args.tabId,extraUrl,args.action||null);
+    await checkSafetyPolicy(name,args.tabId,extraUrl,args.action||null,args);
   }
   if(typeof resolveMarkTarget==='function'&&args.tabId!==undefined){
     args=resolveMarkTarget(args.tabId,args);

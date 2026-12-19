@@ -4,18 +4,37 @@ async function pageOperation(operation, a = {}) {
   const state = globalThis.__maxBrowserState ||= {
     nodes: new Map(),
     ids: new WeakMap(),
+    fps: new Map(),
+    healLog: [],
+    lastHealed: null,
     next: 1,
     prefix: Math.random().toString(36).slice(2, 5),
     lastPrune: 0,
     shadowRootsCache: null,
     shadowObserver: null,
   };
+  state.fps ||= new Map();
+  state.healLog ||= [];
+  const MAX_HINT_BYTES = 400;
+  const MAX_FPS = 1200;
+  const SIMILO_TOP_M = 16;
+  const NON_IDEMPOTENT_RE = /\b(pay|place order|delete|remove|discard|destroy|erase|wipe|confirm|submit|buy|checkout|transfer|charge|send|publish|revoke|unsubscribe|approve|reject|archive|reset|drop)\b|(оплат|оформ|удал|убрат|стерет|очист|подтверд|отправ|куп|перевест|перевод|спис|опублик|отозв|отпис|архивир|утверд|отклон|заблокир|сброс)/i;
+  const POLAR_POS_RE = /\b(save|publish|keep|confirm|accept|approve|enable|subscribe|restore|create|add|apply|allow|start|open|login|sign in|continue|checkout|buy|pay|send|unlock|pin|star)\b|(сохран|опублик|остав|подтверд|приня|одобр|включ|подпис|восстанов|созда|добав|примен|разреш|начат|запуст|откры|войт|вход|продолж|куп|оплат|отправ|разблокир|закреп)/i;
+  const POLAR_NEG_RE = /\b(delete|remove|discard|destroy|erase|wipe|cancel|reject|decline|deny|disable|unsubscribe|revoke|archive|clear|reset|drop|close|logout|sign out|abort|stop|lock|block|unpin|unstar)\b|(удал|убрат|стерет|очист|отмен|отклон|отказ|выключ|отключ|отпис|отозв|архив|сброс|закры|выйт|выход|прерв|останов|заблокир|откреп)/i;
+  const ANCHOR_TAGS = new Set(['tr', 'li', 'article', 'dialog', 'fieldset', 'form', 'section']);
+  const SIMILO_INTERACTIVE_SEL = 'a,button,input,select,textarea,summary,[role],[onclick],[tabindex],[contenteditable]';
+  const SIMILO_W = { role: 0.13, tag: 0.04, name: 0.17, text: 0.12, testId: 0.16, id: 0.06, attrName: 0.05, placeholder: 0.05, anchor: 0.15, rect: 0.07 };
   const now = Date.now();
   if (state.nodes.size > 200 && now - (state.lastPrune || 0) > 5000) {
     state.lastPrune = now;
     for (const [id, refObj] of state.nodes) {
       const node = typeof refObj?.deref === 'function' ? refObj.deref() : refObj;
       if (!node?.isConnected) state.nodes.delete(id);
+    }
+    while (state.fps.size > MAX_FPS) {
+      const oldest = state.fps.keys().next().value;
+      if (oldest === undefined) break;
+      state.fps.delete(oldest);
     }
   }
   if (typeof MutationObserver !== 'undefined' && !state.shadowObserver && document.documentElement) {
@@ -79,6 +98,11 @@ async function pageOperation(operation, a = {}) {
     return r.flatMap(root => Array.from(root.querySelectorAll(selector)));
   }
 
+  function styleOf(el) {
+    const win = el?.ownerDocument?.defaultView;
+    return (win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle : getComputedStyle)(el);
+  }
+
   function isSensitive(el, preStyle) {
     const attrType = (el.getAttribute('type') || '').toLowerCase();
     if (attrType === 'password' || attrType === 'hidden') return true;
@@ -87,7 +111,7 @@ async function pageOperation(operation, a = {}) {
     if (propType === 'password' || propType === 'hidden') return true;
     const tag = el.tagName.toLowerCase();
     if (tag === 'textarea' || ['text', 'search', 'email', 'tel', 'url', 'number'].includes(propType)) {
-      const style = preStyle || getComputedStyle(el);
+      const style = preStyle || styleOf(el);
       const sec = style.webkitTextSecurity;
       const font = String(style.fontFamily || '').toLowerCase();
       if ((sec && sec !== 'none') || font.includes('text-security')) return true;
@@ -159,7 +183,7 @@ async function pageOperation(operation, a = {}) {
         for (const c of chain) parentVisCache.set(c, false);
         return false;
       }
-      const st = getComputedStyle(cur);
+      const st = styleOf(cur);
       if (st.display === 'none' || st.opacity === '0') {
         for (const c of chain) parentVisCache.set(c, false);
         return false;
@@ -172,7 +196,7 @@ async function pageOperation(operation, a = {}) {
 
   function visible(el, preStyle, preRect) {
     if (!el || !el.isConnected) return false;
-    const style = preStyle || getComputedStyle(el);
+    const style = preStyle || styleOf(el);
     if (style.visibility === 'hidden' || style.visibility === 'collapse' || style.display === 'none' || style.opacity === '0') return false;
     if (el.hasAttribute('inert')) return false;
     if (style.display !== 'contents') {
@@ -194,7 +218,336 @@ async function pageOperation(operation, a = {}) {
     return r.width > 0 && r.height > 0 && r.top < window.innerHeight && r.bottom > 0 && r.left < window.innerWidth && r.right > 0;
   }
 
-  function ref(el) {
+  const utf8ByteLen = str => {
+    try {
+      if (typeof TextEncoder === 'function') return new TextEncoder().encode(str).length;
+    } catch {}
+    try { return unescape(encodeURIComponent(str)).length; } catch { return str.length; }
+  };
+  const makeActionHint = payload => {
+    const out = {
+      reason: String(payload.reason || 'action_failed'),
+      blockerRef: payload.blockerRef ?? null,
+      ...(payload.blockerType ? { blockerType: String(payload.blockerType) } : {}),
+      suggestedAction: String(payload.suggestedAction || 'Take a fresh page_snapshot.').slice(0, 140),
+      ...(Array.isArray(payload.candidates) && payload.candidates.length ? { candidates: payload.candidates.slice(0, 3) } : {}),
+    };
+    if (utf8ByteLen(JSON.stringify(out)) <= MAX_HINT_BYTES) return out;
+    if (out.candidates) {
+      out.candidates = out.candidates.slice(0, 2).map(c => ({
+        ref: c.ref, role: c.role || '', name: normalize(c.name || '').slice(0, 20), score: c.score,
+      }));
+    }
+    out.suggestedAction = out.suggestedAction.slice(0, 80);
+    if (utf8ByteLen(JSON.stringify(out)) <= MAX_HINT_BYTES) return out;
+    delete out.candidates;
+    out.suggestedAction = out.suggestedAction.slice(0, 48);
+    if (utf8ByteLen(JSON.stringify(out)) <= MAX_HINT_BYTES) return out;
+    out.suggestedAction = out.suggestedAction.slice(0, 16);
+    return out;
+  };
+  const actionError = (message, hintPayload) => {
+    const err = Error(message);
+    if (hintPayload) err.__maxHint = makeActionHint(hintPayload);
+    return err;
+  };
+  const isStableId = id => {
+    const s = String(id || '').trim();
+    if (!s || s.length > 80) return false;
+    if (/^:r[a-z0-9]+:$/i.test(s)) return false;
+    if (/^\d+$/.test(s)) return false;
+    if (/^[a-f0-9]{16,}$/i.test(s) || /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(s)) return false;
+    return true;
+  };
+  const tokSimilo = v => new Set(normalize(v).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean));
+  const jaccard = (a, b) => {
+    const A = tokSimilo(a), B = tokSimilo(b);
+    if (!A.size && !B.size) return 1;
+    if (!A.size || !B.size) return 0;
+    let inter = 0;
+    for (const x of A) if (B.has(x)) inter++;
+    return inter / (A.size + B.size - inter);
+  };
+  const strSim = (a, b) => {
+    const s1 = normalize(a).toLowerCase(), s2 = normalize(b).toLowerCase();
+    if (!s1 && !s2) return 1;
+    if (!s1 || !s2) return 0;
+    if (s1 === s2) return 1;
+    return Math.max(jaccard(s1, s2), (s1.includes(s2) || s2.includes(s1)) ? 0.75 : 0);
+  };
+  const eqSim = (a, b) => (!a && !b) ? 0.5 : (a === b ? 1 : 0);
+  const rectSim = (a, b) => {
+    if (!a || !b) return 0.5;
+    const dist = Math.hypot((a.x + a.w / 2) - (b.x + b.w / 2), (a.y + a.h / 2) - (b.y + b.h / 2));
+    const dScore = Math.max(0, 1 - dist / 400);
+    const sScore = 1 - Math.min(1, (Math.abs(a.w - b.w) + Math.abs(a.h - b.h)) / Math.max(40, a.w + a.h));
+    return 0.65 * dScore + 0.35 * sScore;
+  };
+  const hasPolarConflict = (a, b) => {
+    const sa = normalize(a), sb = normalize(b);
+    if (!sa || !sb) return false;
+    const aPos = POLAR_POS_RE.test(sa), aNeg = POLAR_NEG_RE.test(sa);
+    const bPos = POLAR_POS_RE.test(sb), bNeg = POLAR_NEG_RE.test(sb);
+    if ((aPos && !aNeg && bNeg && !bPos) || (aNeg && !aPos && bPos && !bNeg)) return true;
+    if (NON_IDEMPOTENT_RE.test(sa) && NON_IDEMPOTENT_RE.test(sb)) {
+      const na = (sa.match(/\d+(?:[.,]\d+)?/g) || []).join(',');
+      const nb = (sb.match(/\d+(?:[.,]\d+)?/g) || []).join(',');
+      if (na && nb && na !== nb) return true;
+    }
+    return false;
+  };
+  function findInertAncestor(el) {
+    let cur = el;
+    let guard = 0;
+    while (cur && cur.nodeType === 1 && guard++ < 64) {
+      if (cur.hasAttribute?.('inert')) return cur;
+      cur = cur.parentElement || cur.getRootNode?.()?.host || null;
+    }
+    return null;
+  }
+  function findDisabledBlocker(el) {
+    if (!el) return null;
+    if (el.disabled) return { el, type: 'self-disabled' };
+    if (el.getAttribute?.('aria-disabled') === 'true') return { el, type: 'aria-disabled' };
+    let prev = el;
+    let cur = el.parentElement;
+    let guard = 0;
+    while (cur && cur.nodeType === 1 && guard++ < 64) {
+      const tag = cur.tagName?.toLowerCase();
+      if (tag === 'fieldset' && (cur.disabled || cur.hasAttribute?.('disabled'))) {
+        const children = cur.children || [];
+        let firstLegend = null;
+        for (let i = 0; i < children.length; i++) {
+          if (children[i]?.tagName?.toLowerCase() === 'legend') { firstLegend = children[i]; break; }
+        }
+        if (!(firstLegend && prev === firstLegend)) {
+          return { el: cur, type: 'fieldset-disabled' };
+        }
+      }
+      prev = cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+  function getAnchorInfo(el, ownLabel) {
+    let cur = el.parentElement || el.getRootNode?.()?.host || null;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth++ < 8) {
+      const tag = cur.tagName?.toLowerCase() || '';
+      const r = cur.getAttribute?.('role') || '';
+      const rowId = cur.getAttribute?.('data-row-id') || cur.getAttribute?.('data-item-id') || cur.getAttribute?.('data-id') || cur.getAttribute?.('data-testid') || '';
+      if (rowId || ANCHOR_TAGS.has(tag) || r === 'row' || r === 'listitem' || r === 'article') {
+        const anchorId = rowId || (isStableId(cur.id) ? cur.id : '');
+        let anchorText = normalize(cur.getAttribute?.('aria-label') || cur.textContent || '').slice(0, 120);
+        if (ownLabel && anchorText) {
+          const idx = anchorText.toLowerCase().indexOf(ownLabel.toLowerCase());
+          if (idx >= 0) {
+            const stripped = normalize(anchorText.slice(0, idx) + ' ' + anchorText.slice(idx + ownLabel.length));
+            if (stripped) anchorText = stripped;
+          }
+        }
+        return { anchorId, anchorText: anchorText.slice(0, 80) };
+      }
+      cur = cur.parentElement || cur.getRootNode?.()?.host || null;
+    }
+    return { anchorId: '', anchorText: '' };
+  }
+  function isSensitiveNoLayout(el) {
+    const attrType = (el.getAttribute?.('type') || '').toLowerCase();
+    if (attrType === 'password' || attrType === 'hidden') return true;
+    if (el[Symbol.for('max.sensitiveField')]) return true;
+    const propType = String(el.type || '').toLowerCase();
+    if (propType === 'password' || propType === 'hidden') return true;
+    const ac = (el.getAttribute?.('autocomplete') || '').toLowerCase();
+    return ['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc', 'cc-exp', 'cc-exp-month', 'cc-exp-year'].some(k => ac.includes(k));
+  }
+  function fpName(el, preText = null) {
+    const labelled = el.getAttribute?.('aria-labelledby');
+    if (labelled) {
+      const root = el.getRootNode?.() || document;
+      const label = labelled.split(/\s+/).map(id => root.getElementById?.(id)?.textContent || document.getElementById?.(id)?.textContent || '').join(' ');
+      if (normalize(label)) return normalize(label);
+    }
+    if (el.hasAttribute?.('aria-label')) return normalize(el.getAttribute('aria-label'));
+    if (el.labels?.length) return normalize(Array.from(el.labels).map(label => {
+      const copy = label.cloneNode(true);
+      for (const control of copy.querySelectorAll('input,select,textarea,button')) control.remove();
+      return copy.textContent;
+    }).join(' '));
+    if (el.tagName === 'IMG') return normalize(el.alt);
+    if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(el.type)) return normalize(el.value);
+    if (el.tagName === 'SELECT' && !isSensitiveNoLayout(el)) {
+      const opt = el.options?.[el.selectedIndex] || el.querySelector?.('option[selected]');
+      if (opt?.textContent?.trim()) return normalize(opt.textContent);
+    }
+    if (['INPUT', 'TEXTAREA'].includes(el.tagName)) {
+      const ph = el.getAttribute?.('placeholder') || el.getAttribute?.('title');
+      if (ph && normalize(ph)) return normalize(ph);
+      if (!isSensitiveNoLayout(el) && el.value && el.value.length < 50 && normalize(el.value)) return normalize(el.value);
+      return '';
+    }
+    const tag = el.tagName?.toLowerCase() || '';
+    const r = el.getAttribute?.('role');
+    if (['button', 'a', 'summary'].includes(tag) || /^h[1-6]$/.test(tag) || ['button', 'link', 'menuitem', 'tab', 'option', 'heading'].includes(r)) {
+      const txt = preText !== null ? preText : normalize(el.textContent || '');
+      return txt || normalize(el.title || el.getAttribute?.('placeholder'));
+    }
+    let direct = '';
+    for (const n of el.childNodes || []) if (n.nodeType === Node.TEXT_NODE) direct += n.textContent;
+    const trimmed = normalize(direct);
+    if (trimmed.length >= 3) return trimmed.slice(0, 120);
+    return normalize(el.title || el.getAttribute?.('placeholder'));
+  }
+  function captureFp(el, preRect = null) {
+    const tag = el.tagName?.toLowerCase() || '';
+    const elRole = role(el) || tag;
+    const isPwd = isSensitiveNoLayout(el);
+    const text = isPwd ? '' : normalize(el.textContent || '').slice(0, 120);
+    const rawName = normalize(fpName(el, isPwd ? null : text)).slice(0, 120);
+    const testId = el.getAttribute?.('data-testid') || el.getAttribute?.('data-test') || '';
+    const id = isStableId(el.id) ? el.id : '';
+    const attrName = el.getAttribute?.('name') || '';
+    const placeholder = el.getAttribute?.('placeholder') || '';
+    const { anchorId, anchorText } = getAnchorInfo(el, rawName || text);
+    const rect = preRect && (preRect.width > 0 || preRect.height > 0)
+      ? { x: preRect.x ?? preRect.left ?? 0, y: preRect.y ?? preRect.top ?? 0, w: preRect.width, h: preRect.height }
+      : null;
+    return { tag, role: elRole, name: rawName, text, testId, id, attrName, placeholder, anchorId, anchorText, rect };
+  }
+  function anchorScore(t, c) {
+    if (!t.anchorId && !c.anchorId && !t.anchorText && !c.anchorText) return 0.5;
+    if (t.anchorId && c.anchorId) return t.anchorId === c.anchorId ? 1 : 0;
+    if (t.anchorText && c.anchorText) return strSim(t.anchorText, c.anchorText);
+    return 0.25;
+  }
+  function similoScore(t, c, includeRect) {
+    let num = 0, den = 0;
+    const add = (w, v) => { num += w * v; den += w; };
+    add(SIMILO_W.role, eqSim(t.role, c.role));
+    add(SIMILO_W.tag, eqSim(t.tag, c.tag));
+    add(SIMILO_W.name, strSim(t.name, c.name));
+    add(SIMILO_W.text, strSim(t.text, c.text));
+    if (t.testId || c.testId) add(SIMILO_W.testId, t.testId && t.testId === c.testId ? 1 : 0);
+    if (t.id || c.id) add(SIMILO_W.id, t.id && t.id === c.id ? 1 : 0);
+    if (t.attrName || c.attrName) add(SIMILO_W.attrName, t.attrName && t.attrName === c.attrName ? 1 : 0);
+    if (t.placeholder || c.placeholder) add(SIMILO_W.placeholder, strSim(t.placeholder, c.placeholder));
+    if (t.anchorId || c.anchorId || t.anchorText || c.anchorText) add(SIMILO_W.anchor, anchorScore(t, c));
+    if (includeRect && t.rect && c.rect) add(SIMILO_W.rect, rectSim(t.rect, c.rect));
+    return den ? num / den : 0;
+  }
+  function strSimPre(s1, t1, s2Raw) {
+    const s2 = normalize(s2Raw).toLowerCase();
+    if (!s1 && !s2) return 1;
+    if (!s1 || !s2) return 0;
+    if (s1 === s2) return 1;
+    const t2 = tokSimilo(s2);
+    let j = 0;
+    if (t1.size && t2.size) {
+      let inter = 0;
+      for (const x of t1) if (t2.has(x)) inter++;
+      j = inter / (t1.size + t2.size - inter);
+    }
+    return Math.max(j, (s1.includes(s2) || s2.includes(s1)) ? 0.75 : 0);
+  }
+  function relocalizeCascade(savedFp) {
+    const t0Name = savedFp.name || savedFp.text;
+    const tNameLow = normalize(savedFp.name).toLowerCase();
+    const tTextLow = normalize(savedFp.text).toLowerCase();
+    const tNameToks = tokSimilo(tNameLow);
+    const tTextToks = tokSimilo(tTextLow);
+    const tAnchorLow = normalize(savedFp.anchorText).toLowerCase();
+    const tAnchorToks = tokSimilo(tAnchorLow);
+    const hasAnchor = !!(savedFp.anchorId || savedFp.anchorText);
+    const hasText = !!(tNameLow || tTextLow);
+    const isTargetInteractive = INTERACTIVE_ROLES.has(savedFp.role) || ['a', 'button', 'input', 'select', 'textarea', 'summary'].includes(savedFp.tag);
+    let pool = isTargetInteractive ? all(SIMILO_INTERACTIVE_SEL) : [];
+    if (!pool.length) pool = savedFp.tag ? all(savedFp.tag) : all('*');
+    const stage1 = [];
+    let scannedCount = 0;
+    for (const el of pool) {
+      if (isOverlay(el)) continue;
+      if (el.hidden || el.getAttribute?.('aria-hidden') === 'true' || findInertAncestor(el)) continue;
+      if (findDisabledBlocker(el)) continue;
+      scannedCount++;
+      const tag = el.tagName?.toLowerCase() || '';
+      const elRole = role(el) || tag;
+      const testId = el.getAttribute?.('data-testid') || el.getAttribute?.('data-test') || '';
+      const id = isStableId(el.id) ? el.id : '';
+      const attrName = el.getAttribute?.('name') || '';
+      const placeholder = el.getAttribute?.('placeholder') || '';
+      const isPwd = isSensitiveNoLayout(el);
+      const text = isPwd ? '' : normalize(el.textContent || '').slice(0, 120);
+      const rawName = normalize(fpName(el, isPwd ? null : text)).slice(0, 120);
+
+      let num = 0, den = 0;
+      const add = (w, v) => { num += w * v; den += w; };
+      add(SIMILO_W.role, eqSim(savedFp.role, elRole));
+      add(SIMILO_W.tag, eqSim(savedFp.tag, tag));
+      const nSim = strSimPre(tNameLow, tNameToks, rawName);
+      const xSim = strSimPre(tTextLow, tTextToks, text);
+      add(SIMILO_W.name, nSim);
+      add(SIMILO_W.text, xSim);
+      const testIdHit = !!(savedFp.testId && testId && savedFp.testId === testId);
+      if (savedFp.testId || testId) add(SIMILO_W.testId, testIdHit ? 1 : 0);
+      if (savedFp.id || id) add(SIMILO_W.id, savedFp.id && savedFp.id === id ? 1 : 0);
+      if (savedFp.attrName || attrName) add(SIMILO_W.attrName, savedFp.attrName && savedFp.attrName === attrName ? 1 : 0);
+      if (savedFp.placeholder || placeholder) add(SIMILO_W.placeholder, strSim(savedFp.placeholder, placeholder));
+      const maxPossibleWithAnchor = den ? (num + (hasAnchor ? SIMILO_W.anchor : 0)) / (den + (hasAnchor ? SIMILO_W.anchor : 0)) : 0;
+      if (maxPossibleWithAnchor < 0.40) continue;
+      let anchorId = '', anchorText = '';
+      if (hasAnchor || testIdHit || (hasText && (nSim >= 0.5 || xSim >= 0.5))) {
+        const aInfo = getAnchorInfo(el, rawName || text);
+        anchorId = aInfo.anchorId;
+        anchorText = aInfo.anchorText;
+        if (hasAnchor || anchorId || anchorText) {
+          let aScore = 0.25;
+          if (savedFp.anchorId && anchorId) aScore = savedFp.anchorId === anchorId ? 1 : 0;
+          else if (tAnchorLow && anchorText) aScore = strSimPre(tAnchorLow, tAnchorToks, anchorText);
+          add(SIMILO_W.anchor, aScore);
+        }
+      }
+      const cheap = den ? num / den : 0;
+      if (cheap >= 0.40) {
+        stage1.push({ el, cfp: { tag, role: elRole, name: rawName, text, testId, id, attrName, placeholder, anchorId, anchorText, rect: null }, cheap });
+      }
+    }
+    stage1.sort((x, y) => y.cheap - x.cheap);
+    const shortList = stage1.slice(0, SIMILO_TOP_M);
+    const stage2 = [];
+    let layoutCount = 0;
+    for (const item of shortList) {
+      layoutCount++;
+      const r = item.el.getBoundingClientRect?.();
+      if (!visible(item.el, null, r)) continue;
+      const fullFp = r && (r.width > 0 || r.height > 0)
+        ? { ...item.cfp, rect: { x: r.x ?? r.left ?? 0, y: r.y ?? r.top ?? 0, w: r.width, h: r.height } }
+        : item.cfp;
+      const score = Number(similoScore(savedFp, fullFp, !!savedFp.rect).toFixed(3));
+      stage2.push({ el: item.el, fp: fullFp, score });
+    }
+    stage2.sort((x, y) => y.score - x.score);
+    const top1 = stage2[0] || null;
+    const top2 = stage2[1] || null;
+    const margin = top1 ? Number((top1.score - (top2 ? top2.score : 0)).toFixed(3)) : 0;
+    const top1Name = top1 ? (top1.fp.name || top1.fp.text) : '';
+    const polar = !!top1 && hasPolarConflict(t0Name, top1Name);
+    const isNonIdem = NON_IDEMPOTENT_RE.test(t0Name) || NON_IDEMPOTENT_RE.test(top1Name);
+    let anchorMismatch = false;
+    if (top1) {
+      if (savedFp.anchorId && top1.fp.anchorId && savedFp.anchorId !== top1.fp.anchorId) anchorMismatch = true;
+      else if (savedFp.anchorText && top1.fp.anchorText && strSim(savedFp.anchorText, top1.fp.anchorText) < 0.35) anchorMismatch = true;
+      else if (isNonIdem && savedFp.anchorId && !top1.fp.anchorId) anchorMismatch = true;
+    }
+    const minScore = isNonIdem ? 0.85 : 0.72;
+    const minMargin = isNonIdem ? 0.15 : 0.12;
+    const safe = !!top1 && top1.score >= minScore && margin >= minMargin && !polar && !anchorMismatch;
+    const topK = stage2.slice(0, 3).map(c => ({
+      ref: ref(c.el), role: c.fp.role, name: normalize(c.fp.name || c.fp.text).slice(0, 24), score: c.score,
+    }));
+    return { safe, top1, margin, polar, anchorMismatch, isNonIdem, scannedCount, layoutCount, topK };
+  }
+
+  function ref(el, preRect = null) {
     let id = state.ids.get(el);
     if (id && resolveRef(id) !== el) id = null;
     if (!id) {
@@ -202,15 +555,22 @@ async function pageOperation(operation, a = {}) {
       state.ids.set(el, id);
       state.nodes.set(id, typeof WeakRef === 'function' ? new WeakRef(el) : el);
     }
+    if (!state.fps.has(id) || preRect) {
+      state.fps.set(id, captureFp(el, preRect));
+      if (state.fps.size > MAX_FPS) {
+        const oldest = state.fps.keys().next().value;
+        if (oldest !== undefined) state.fps.delete(oldest);
+      }
+    }
     return id;
   }
 
   function describe(el, preStyle, preRect) {
-    const style = preStyle || getComputedStyle(el);
+    const style = preStyle || styleOf(el);
     const rect = preRect || el.getBoundingClientRect();
     const sensitive = isSensitive(el, style);
     return {
-      ref: ref(el),
+      ref: ref(el, rect),
       tag: el.tagName.toLowerCase(),
       role: role(el),
       name: name(el).slice(0, 500),
@@ -248,7 +608,12 @@ async function pageOperation(operation, a = {}) {
     const vpBandTop = -300;
     const vpBandBottom = (window.innerHeight || 900) + 300;
     const lines = [];
+    const visitedDocs = new Set([document]);
     let count = 0;
+    let offscreenAbove = 0;
+    let offscreenBelow = 0;
+    let foldedGroups = 0;
+    let mdlSavedBytes = 0;
 
     function directText(el) {
       let s = '';
@@ -256,16 +621,73 @@ async function pageOperation(operation, a = {}) {
       return normalize(s);
     }
 
-    function inViewportBand(rect) {
-      if (!viewportOnly || !rect) return true;
-      if (rect.width === 0 && rect.height === 0) return false;
-      return rect.bottom >= vpBandTop && rect.top <= vpBandBottom;
+    function computedStyleFor(el) {
+      return styleOf(el);
     }
 
-    function shouldInclude(el, isRootSubtree, style, rect) {
+    function inViewportBand(rect, offsetY = 0) {
+      if (!viewportOnly || !rect) return true;
+      if (rect.width === 0 && rect.height === 0) return false;
+      const top = rect.top + offsetY;
+      const bottom = rect.bottom + offsetY;
+      return bottom >= vpBandTop && top <= vpBandBottom;
+    }
+
+    function recordOffscreen(el, rect, offsetY, style) {
+      if (!viewportOnly || !rect || (rect.width === 0 && rect.height === 0)) return;
+      if (!includeHidden && !visible(el, style, rect)) return;
+      if (!(isInteractive(el) || isLandmarkOrHeading(el) || name(el) || directText(el).length >= 3)) return;
+      if (rect.bottom + offsetY < vpBandTop) offscreenAbove++;
+      else if (rect.top + offsetY > vpBandBottom) offscreenBelow++;
+    }
+
+    function rowByteEstimate(el) {
+      const t = (el.tagName || '').toLowerCase();
+      const r = role(el) || t;
+      const lbl = name(el) || directText(el) || normalize(el.textContent || '');
+      const href = el.getAttribute?.('href') || '';
+      const val = (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && el.value ? el.value : '';
+      // Approximate serialized bytes: role + "label" + [ref] + attrs + newline
+      return r.length + Math.min(120, lbl.length) + 12 + (href ? Math.min(80, href.length) + 8 : 0) + (val ? Math.min(80, val.length) + 9 : 0);
+    }
+
+    function inspectSubtreeForFold(el) {
+      // Single bounded iterative pass: detects iframes/shadowRoots (never fold) and
+      // summarizes interactive/stateful structure so unique/anomalous items stay intact.
+      const stack = [el];
+      let visited = 0;
+      let iCount = 0;
+      let stateFlags = 0;
+      const iTags = [];
+      while (stack.length) {
+        const cur = stack.pop();
+        if (!cur || !cur.tagName) continue;
+        if (++visited > 64) return { blocked: true, sig: '' };
+        const t = cur.tagName.toLowerCase();
+        if (t === 'iframe' || cur.shadowRoot) return { blocked: true, sig: '' };
+        if (cur !== el && (isInteractive(cur) || cur.tagName === 'SELECT')) {
+          iCount++;
+          if (iTags.length < 6) iTags.push(role(cur) || t);
+        }
+        if (cur.disabled || cur.getAttribute?.('aria-disabled') === 'true') stateFlags |= 1;
+        if (cur.checked || cur.getAttribute?.('aria-checked') === 'true') stateFlags |= 2;
+        if (cur.selected || cur.getAttribute?.('aria-selected') === 'true') stateFlags |= 4;
+        if (cur.getAttribute?.('aria-expanded') === 'true') stateFlags |= 8;
+        const chs = cur.children;
+        if (chs) {
+          for (let i = chs.length - 1; i >= 0; i--) stack.push(chs[i]);
+        }
+      }
+      return { blocked: false, sig: `${iCount}|${stateFlags}|${iTags.join(',')}` };
+    }
+
+    function shouldInclude(el, isRootSubtree, style, rect, offsetY) {
       if (isRootSubtree) return true;
       if (!includeHidden && !visible(el, style, rect)) return false;
-      if (viewportOnly && !inViewportBand(rect)) return false;
+      if (viewportOnly && !inViewportBand(rect, offsetY)) {
+        if (el.childElementCount === 0) recordOffscreen(el, rect, offsetY, style);
+        return false;
+      }
       if (filter === 'interactive') return isInteractive(el);
       if (isInteractive(el) || isLandmarkOrHeading(el)) return true;
       if (name(el) || directText(el).length >= 3) return true;
@@ -273,14 +695,14 @@ async function pageOperation(operation, a = {}) {
       return !!r && r !== 'img';
     }
 
-    function walk(el, depth, isSubtreeRoot) {
+    function walk(el, depth, isSubtreeRoot, offsetY = 0) {
       if (count >= maxEls || depth > maxDepth || !el || !el.tagName) return;
       const tag = el.tagName.toLowerCase();
       if (SKIP_TAGS.has(tag) || isOverlay(el)) return;
       let style = null;
       if (!isSubtreeRoot && !includeHidden) {
         if (el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('inert')) return;
-        style = getComputedStyle(el);
+        style = computedStyleFor(el);
         if (style.display === 'none' || style.opacity === '0') return;
       }
       const elRole = role(el);
@@ -289,10 +711,11 @@ async function pageOperation(operation, a = {}) {
         return;
       }
       const rect = viewportOnly ? el.getBoundingClientRect() : null;
-      if (viewportOnly && !isSubtreeRoot && el.childElementCount === 0 && !inViewportBand(rect)) {
+      if (viewportOnly && !isSubtreeRoot && tag !== 'iframe' && el.childElementCount === 0 && !el.shadowRoot && !inViewportBand(rect, offsetY)) {
+        recordOffscreen(el, rect, offsetY, style);
         return;
       }
-      const include = shouldInclude(el, isSubtreeRoot, style, rect);
+      const include = shouldInclude(el, isSubtreeRoot, style, rect, offsetY);
       if (include) {
         count++;
         const r = role(el) || tag;
@@ -328,7 +751,16 @@ async function pageOperation(operation, a = {}) {
       if (tag !== 'svg' && (el.tagName !== 'SELECT' || isSensitive(el, style)) && depth < maxDepth) {
         const nextDepth = include ? depth + 1 : depth;
         if (el.shadowRoot) {
-          for (const child of el.shadowRoot.children) walk(child, nextDepth, false);
+          for (const child of el.shadowRoot.children) walk(child, nextDepth, false, offsetY);
+        }
+        if (tag === 'iframe') {
+          let frameDoc = null;
+          try { frameDoc = el.contentDocument; } catch { frameDoc = null; }
+          if (frameDoc && frameDoc.body && !visitedDocs.has(frameDoc)) {
+            visitedDocs.add(frameDoc);
+            const fOffset = offsetY + (rect ? rect.top : 0);
+            walk(frameDoc.body, nextDepth, false, fOffset);
+          }
         }
         const kids = Array.from(el.children || []);
         let compacted = false;
@@ -342,18 +774,57 @@ async function pageOperation(operation, a = {}) {
             if (c > topCount) { topCount = c; topSig = sig; }
           }
           if (topCount >= 10 && topCount >= Math.floor(kids.length * 0.8)) {
-            compacted = true;
             const childTag = topSig.split('|')[0];
-            for (const ch of kids.slice(0, 3)) walk(ch, nextDepth, false);
             const skipped = kids.length - 5;
             if (skipped > 0) {
-              lines.push(' '.repeat(nextDepth) + `... [${skipped} similar ${childTag} items omitted — pass compactLists=false or selector/ref to expand]`);
+              // Strict lossless MDL break-even gate:
+              // 1) Refuse folding if any omitted item differs in tag|role, contains iframe/shadowRoot,
+              //    or differs in interactive/stateful structure from the kept head/tail template.
+              // 2) Sum actual byte estimate only over visible, in-band omitted rows (never fold empty/hidden slices).
+              const sampleNodes = [...kids.slice(0, 3), ...kids.slice(-2)];
+              const middleNodes = kids.slice(3, -2);
+              let canFold = true;
+              let templateSig = null;
+              for (const sn of sampleNodes) {
+                const snSig = (sn.tagName || '').toLowerCase() + '|' + (role(sn) || '');
+                if (snSig !== topSig) continue;
+                const info = inspectSubtreeForFold(sn);
+                if (info.blocked) { canFold = false; break; }
+                if (templateSig === null) templateSig = info.sig;
+                else if (info.sig !== templateSig) { canFold = false; break; }
+              }
+              let rawSliceCost = 0;
+              let visibleMiddle = 0;
+              if (canFold && templateSig !== null) {
+                for (const mn of middleNodes) {
+                  const mnSig = (mn.tagName || '').toLowerCase() + '|' + (role(mn) || '');
+                  if (mnSig !== topSig) { canFold = false; break; }
+                  const info = inspectSubtreeForFold(mn);
+                  if (info.blocked || info.sig !== templateSig) { canFold = false; break; }
+                  const mStyle = includeHidden ? null : computedStyleFor(mn);
+                  const mRect = viewportOnly ? mn.getBoundingClientRect() : null;
+                  if (!includeHidden && !visible(mn, mStyle, mRect)) continue;
+                  if (viewportOnly && !inViewportBand(mRect, offsetY)) continue;
+                  if (!shouldInclude(mn, false, mStyle, mRect, offsetY) && mn.childElementCount === 0 && !mn.shadowRoot) continue;
+                  visibleMiddle++;
+                  rawSliceCost += rowByteEstimate(mn) + nextDepth + 1;
+                }
+              }
+              const summaryLine = ' '.repeat(nextDepth) + `... [${skipped} similar ${childTag} items omitted — pass compactLists=false or selector/ref to expand]`;
+              const schemaCost = summaryLine.length + 1; // K(schema) with K(delta)=0 for omission summary
+              if (canFold && visibleMiddle > 0 && rawSliceCost > schemaCost) {
+                compacted = true;
+                foldedGroups++;
+                mdlSavedBytes += Math.round(rawSliceCost - schemaCost);
+                for (const ch of kids.slice(0, 3)) walk(ch, nextDepth, false, offsetY);
+                lines.push(summaryLine);
+                for (const ch of kids.slice(-2)) walk(ch, nextDepth, false, offsetY);
+              }
             }
-            for (const ch of kids.slice(-2)) walk(ch, nextDepth, false);
           }
         }
         if (!compacted) {
-          for (const child of kids) walk(child, nextDepth, false);
+          for (const child of kids) walk(child, nextDepth, false, offsetY);
         }
       }
     }
@@ -366,7 +837,10 @@ async function pageOperation(operation, a = {}) {
       rootEl = all(opts.selector)[0];
       if (!rootEl) throw Error('Selector not found for page_snapshot');
     }
-    if (rootEl) walk(rootEl, 0, !!opts.ref || !!opts.selector);
+    if (rootEl) walk(rootEl, 0, !!opts.ref || !!opts.selector, 0);
+    if (viewportOnly && (offscreenAbove > 0 || offscreenBelow > 0)) {
+      lines.push(`[offscreen: ${offscreenAbove} above, ${offscreenBelow} below — scroll or pass viewportOnly=false]`);
+    }
     let tree = lines.join('\n');
     if (count >= maxEls) {
       tree += `\n[truncated at ${maxEls} elements — pass ref or smaller depth to focus]`;
@@ -377,7 +851,7 @@ async function pageOperation(operation, a = {}) {
       if (cut <= 0) cut = maxChars;
       tree = tree.slice(0, cut) + `\n[output truncated at ${cut} of ${fullLen} characters — pass larger maxChars, smaller depth, or ref to focus]`;
     }
-    return {
+    const out = {
       title: document.title,
       url: location.href,
       readyState: document.readyState,
@@ -385,6 +859,10 @@ async function pageOperation(operation, a = {}) {
       total: count,
       tree,
     };
+    if (opts.mdlStats) {
+      out.mdl = { foldedGroups, savedBytes: mdlSavedBytes, offscreenAbove, offscreenBelow };
+    }
+    return out;
   }
 
   function findRanked(query, limit = 20, includeHidden = true, opts = {}) {
@@ -504,7 +982,7 @@ async function pageOperation(operation, a = {}) {
       if (isOverlay(el)) continue;
       const tag = el.tagName.toLowerCase();
       if (SKIP_TAGS.has(tag)) continue;
-      const style = getComputedStyle(el);
+      const style = styleOf(el);
       const rect = el.getBoundingClientRect();
       const vis = visible(el, style, rect);
       if (!includeHidden && !vis) continue;
@@ -575,11 +1053,47 @@ async function pageOperation(operation, a = {}) {
   }
 
   function matches(options) {
+    state.lastHealed = null;
     if (options.ref) {
       const node = resolveRef(options.ref);
       if (!node) {
         if (['detached', 'hidden'].includes(options.state)) return [];
-        throw Error('Stale element reference; take a fresh page_snapshot');
+        const savedFp = state.fps.get(options.ref);
+        if (savedFp && options.selfHeal !== false) {
+          const rel = relocalizeCascade(savedFp);
+          if (rel.safe && rel.top1?.el) {
+            const newRef = ref(rel.top1.el, rel.top1.el.getBoundingClientRect?.());
+            const healed = {
+              healedFrom: options.ref,
+              healedTo: newRef,
+              score: rel.top1.score,
+              margin: rel.margin,
+              scanned: rel.scannedCount,
+              layoutChecked: rel.layoutCount,
+            };
+            state.lastHealed = healed;
+            state.healLog.push({ ts: Date.now(), op: operation, ...healed });
+            if (state.healLog.length > 20) state.healLog.shift();
+            return [rel.top1.el];
+          }
+          const reason = rel.polar ? 'polar_conflict' : rel.anchorMismatch ? 'anchor_mismatch' : 'ambiguous_stale_ref';
+          const sug = rel.polar
+            ? 'Polarity mismatch; re-snapshot and verify target.'
+            : rel.anchorMismatch
+              ? 'Row/card anchor changed; re-snapshot before acting.'
+              : 'Re-snapshot and pick explicit ref.';
+          throw actionError('Stale element reference; take a fresh page_snapshot', {
+            reason,
+            blockerRef: null,
+            suggestedAction: sug,
+            candidates: rel.topK,
+          });
+        }
+        throw actionError('Stale element reference; take a fresh page_snapshot', {
+          reason: 'stale_ref',
+          blockerRef: null,
+          suggestedAction: 'Take a fresh page_snapshot.',
+        });
       }
       return [node];
     }
@@ -628,14 +1142,122 @@ async function pageOperation(operation, a = {}) {
     return elements[0];
   }
 
-  function checkOcclusion(el, preStyle) {
-    const style = preStyle || getComputedStyle(el);
-    if (style.pointerEvents === 'none') throw Error('Element has pointer-events: none');
+  function deepElementFromPoint(cx, cy, startRoot, ownerDoc) {
+    const doc = ownerDoc || (startRoot?.nodeType === 9 ? startRoot : startRoot?.ownerDocument) || document;
+    let cur = typeof doc.elementFromPoint === 'function'
+      ? doc.elementFromPoint(cx, cy)
+      : (doc !== document && typeof document.elementFromPoint === 'function' ? document.elementFromPoint(cx, cy) : null);
+    if (!cur && startRoot && startRoot !== doc && typeof startRoot.elementFromPoint === 'function') {
+      cur = startRoot.elementFromPoint(cx, cy);
+    }
+    const visited = new Set();
+    let depth = 0;
+    while (cur && cur.shadowRoot && typeof cur.shadowRoot.elementFromPoint === 'function' && depth++ < 16) {
+      if (visited.has(cur)) break;
+      visited.add(cur);
+      const inner = cur.shadowRoot.elementFromPoint(cx, cy);
+      if (!inner || inner === cur) break;
+      cur = inner;
+    }
+    return cur;
+  }
+
+  function isComposedAncestor(anc, node) {
+    if (!anc || !node) return false;
+    if (anc === node || anc.contains?.(node)) return true;
+    let cur = node.parentElement || node.getRootNode?.()?.host || null;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth++ < 32) {
+      if (cur === anc) return true;
+      cur = cur.parentElement || cur.getRootNode?.()?.host || null;
+    }
+    return false;
+  }
+
+  function classifyBlocker(blocker) {
+    if (!blocker) return 'overlay';
+    const tag = blocker.tagName?.toLowerCase() || '';
+    const r = blocker.getAttribute?.('role') || '';
+    if (tag === 'dialog' || r === 'dialog' || r === 'alertdialog' || blocker.getAttribute?.('aria-modal') === 'true') {
+      return 'modal';
+    }
+    const st = styleOf(blocker);
+    const br = blocker.getBoundingClientRect?.() || { height: 0 };
+    const win = (blocker.ownerDocument || document).defaultView || window;
+    if ((st.position === 'sticky' || st.position === 'fixed') && (br.height <= win.innerHeight * 0.45 || tag === 'header' || r === 'banner' || tag === 'footer')) {
+      return 'sticky-header';
+    }
+    return 'overlay';
+  }
+
+  function findScrollContainer(el) {
+    let cur = el.parentElement || el.getRootNode?.()?.host || null;
+    let guard = 0;
+    while (cur && cur.nodeType === 1 && guard++ < 48) {
+      const doc = cur.ownerDocument || document;
+      if (cur === doc.body || cur === doc.documentElement) break;
+      const st = styleOf(cur);
+      if (['auto', 'scroll', 'overlay'].includes(st.overflowY) && (cur.scrollHeight || 0) > (cur.clientHeight || 0) + 1) {
+        return cur;
+      }
+      cur = cur.parentElement || cur.getRootNode?.()?.host || null;
+    }
+    return null;
+  }
+
+  function tryCompensateSticky(el, blockerRect, elRect) {
+    let delta = 0;
+    if (blockerRect.top <= elRect.top + 4 && blockerRect.bottom > elRect.top) {
+      delta = -(Math.max(0, blockerRect.bottom - elRect.top) + 12);
+    } else if (blockerRect.bottom >= elRect.bottom - 4 && blockerRect.top < elRect.bottom) {
+      delta = Math.max(0, elRect.bottom - blockerRect.top) + 12;
+    }
+    if (!delta) return false;
+    const scroller = findScrollContainer(el);
+    if (scroller) {
+      const prev = scroller.scrollTop || 0;
+      const max = Math.max(0, (scroller.scrollHeight || 0) - (scroller.clientHeight || 0));
+      const next = Math.max(0, Math.min(max, prev + delta));
+      if (next === prev) return false;
+      scroller.scrollTop = next;
+      return true;
+    }
+    const doc = el.ownerDocument || document;
+    const win = doc.defaultView || window;
+    const prev = win.scrollY || 0;
+    const docH = doc.documentElement?.scrollHeight || doc.body?.scrollHeight || 0;
+    const max = Math.max(0, docH - (win.innerHeight || 0));
+    const next = Math.max(0, Math.min(max, prev + delta));
+    if (next === prev) return false;
+    if (typeof win.scrollBy === 'function') win.scrollBy({ top: next - prev, left: 0, behavior: 'instant' });
+    if ((win.scrollY || 0) === prev && typeof win.scrollTo === 'function') win.scrollTo(win.scrollX || 0, next);
+    return (win.scrollY || 0) !== prev;
+  }
+
+  function checkOcclusion(el, preStyle, compensated = false) {
+    const style = preStyle || styleOf(el);
+    if (style.pointerEvents === 'none') {
+      throw actionError('Element has pointer-events: none', {
+        reason: 'pointer_events_none',
+        blockerRef: ref(el),
+        suggestedAction: 'Wait for transition end or click wrapper.',
+      });
+    }
+    const doc = el.ownerDocument || document;
+    const win = doc.defaultView || window;
+    const winW = win.innerWidth || window.innerWidth;
+    const winH = win.innerHeight || window.innerHeight;
     const r = el.getBoundingClientRect();
     if (!r.width || !r.height) return null;
     const vx0 = Math.max(0, r.left), vy0 = Math.max(0, r.top);
-    const vx1 = Math.min(window.innerWidth, r.right), vy1 = Math.min(window.innerHeight, r.bottom);
-    if (vx1 <= vx0 || vy1 <= vy0) throw Error('Element is outside the viewport');
+    const vx1 = Math.min(winW, r.right), vy1 = Math.min(winH, r.bottom);
+    if (vx1 <= vx0 || vy1 <= vy0) {
+      throw actionError('Element is outside the viewport', {
+        reason: 'offscreen',
+        blockerRef: null,
+        suggestedAction: 'Scroll element into view before acting.',
+      });
+    }
     const vw = vx1 - vx0, vh = vy1 - vy0;
     const points = [
       { x: vx0 + vw / 2, y: vy0 + vh / 2 },
@@ -644,47 +1266,98 @@ async function pageOperation(operation, a = {}) {
       { x: vx0 + vw * 0.25, y: vy0 + vh * 0.75 },
       { x: vx0 + vw * 0.75, y: vy0 + vh * 0.75 },
     ];
-    const root = el.getRootNode();
+    const root = el.getRootNode?.();
+    const elIsOv = isOverlay(el);
     let firstBlocker = null;
     for (const pt of points) {
-      const cx = Math.min(window.innerWidth - 1, Math.max(0, pt.x));
-      const cy = Math.min(window.innerHeight - 1, Math.max(0, pt.y));
-      const hit = (typeof root?.elementFromPoint === 'function' ? root.elementFromPoint(cx, cy) : null) || document.elementFromPoint(cx, cy);
-      if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return { x: cx, y: cy };
+      const cx = Math.min(winW - 1, Math.max(0, pt.x));
+      const cy = Math.min(winH - 1, Math.max(0, pt.y));
+      const hit = deepElementFromPoint(cx, cy, root, doc);
+      if (!hit || hit === el || el.contains?.(hit) || hit.contains?.(el) || (!elIsOv && isOverlay(hit))) return { x: cx, y: cy };
+      if (!hit.shadowRoot && isComposedAncestor(hit, el)) return { x: cx, y: cy };
       if (!firstBlocker) firstBlocker = hit;
     }
+    const blockerType = classifyBlocker(firstBlocker);
+    if (!compensated && blockerType === 'sticky-header') {
+      const br = firstBlocker.getBoundingClientRect?.();
+      if (br && tryCompensateSticky(el, br, r)) {
+        return checkOcclusion(el, style, true);
+      }
+    }
+    const bRef = ref(firstBlocker);
     const tag = firstBlocker.tagName.toLowerCase();
     const id = firstBlocker.id ? '#' + firstBlocker.id : '';
     const cls = typeof firstBlocker.className === 'string' && firstBlocker.className.trim() ? '.' + firstBlocker.className.trim().split(/\s+/).slice(0, 2).join('.') : '';
-    const txt = normalize(firstBlocker.innerText || firstBlocker.getAttribute('aria-label') || '').slice(0, 40);
-    throw Error(`Element is obscured by ${tag}${id}${cls}${txt ? ` "${txt}"` : ''}`);
+    const txt = normalize(firstBlocker.textContent || firstBlocker.getAttribute?.('aria-label') || '').slice(0, 40);
+    const sug = blockerType === 'modal'
+      ? `Close modal ${bRef}.`
+      : blockerType === 'sticky-header'
+        ? 'Scroll further or resize viewport.'
+        : `Dismiss overlay ${bRef}.`;
+    throw actionError(`Element is obscured by ${tag}${id}${cls}${txt ? ` "${txt}"` : ''}`, {
+      reason: 'obscured',
+      blockerRef: bRef,
+      blockerType,
+      suggestedAction: sug,
+    });
   }
 
   function actionable(el, checkObstruction = true) {
-    const style = getComputedStyle(el);
+    const style = styleOf(el);
+    const win = (el.ownerDocument || document).defaultView || window;
+    const winW = win.innerWidth || window.innerWidth;
+    const winH = win.innerHeight || window.innerHeight;
     const r0 = el.getBoundingClientRect();
-    if (!visible(el, style, r0)) throw Error('Element is hidden');
-    if (el.disabled || el.getAttribute('aria-disabled') === 'true') throw Error('Element is disabled');
-    if (r0.bottom <= 0 || r0.top >= window.innerHeight || r0.right <= 0 || r0.left >= window.innerWidth) {
+    const inertEl = findInertAncestor(el);
+    if (inertEl) {
+      throw actionError('Element is inert', {
+        reason: 'inert',
+        blockerRef: ref(inertEl),
+        blockerType: 'inert-subtree',
+        suggestedAction: 'Dismiss modal/drawer controlling inert subtree.',
+      });
+    }
+    if (!visible(el, style, r0)) {
+      throw actionError('Element is hidden', {
+        reason: 'hidden',
+        blockerRef: null,
+        suggestedAction: 'Wait for visibility or open parent container.',
+      });
+    }
+    const dis = findDisabledBlocker(el);
+    if (dis) {
+      const isFs = dis.type === 'fieldset-disabled';
+      throw actionError('Element is disabled', {
+        reason: 'disabled',
+        blockerRef: isFs ? ref(dis.el) : null,
+        blockerType: dis.type,
+        suggestedAction: isFs ? 'Enable parent fieldset.' : 'Satisfy prerequisites first.',
+      });
+    }
+    if (r0.bottom <= 0 || r0.top >= winH || r0.right <= 0 || r0.left >= winW) {
       el.scrollIntoView({ block: 'center', inline: 'nearest' });
     } else {
       el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
     const r = el.getBoundingClientRect();
-    if (r.right <= 0 || r.left >= window.innerWidth || r.bottom <= 0 || r.top >= window.innerHeight) {
-      throw Error('Element is outside the viewport');
+    if (r.right <= 0 || r.left >= winW || r.bottom <= 0 || r.top >= winH) {
+      throw actionError('Element is outside the viewport', {
+        reason: 'offscreen',
+        blockerRef: null,
+        suggestedAction: 'Scroll element into view before acting.',
+      });
     }
     if (checkObstruction) return checkOcclusion(el, style);
     return {
-      x: Math.min(window.innerWidth - 1, Math.max(0, (Math.max(0, r.left) + Math.min(window.innerWidth, r.right)) / 2)),
-      y: Math.min(window.innerHeight - 1, Math.max(0, (Math.max(0, r.top) + Math.min(window.innerHeight, r.bottom)) / 2)),
+      x: Math.min(winW - 1, Math.max(0, (Math.max(0, r.left) + Math.min(winW, r.right)) / 2)),
+      y: Math.min(winH - 1, Math.max(0, (Math.max(0, r.top) + Math.min(winH, r.bottom)) / 2)),
     };
   }
 
   const deadline = () => Date.now() + Math.min(30000, Math.max(0, a.timeoutMs ?? 10000));
   const tick = (ms = 100) => new Promise(resolve => setTimeout(resolve, ms));
 
-  function waitForCondition(checkFn, timeoutMs) {
+  function waitForCondition(checkFn, timeoutMs, intervalMs = 120) {
     const immediate = checkFn();
     if (immediate !== undefined) return Promise.resolve(immediate);
     if (timeoutMs <= 0) return Promise.resolve(undefined);
@@ -715,7 +1388,7 @@ async function pageOperation(operation, a = {}) {
           obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
         } catch {}
       }
-      iv = setInterval(poll, 120);
+      iv = setInterval(poll, intervalMs);
       timer = setTimeout(() => { poll(); done(undefined); }, timeoutMs);
     }).then(res => {
       if (res && res.__thrown) throw res.__thrown;
@@ -769,7 +1442,7 @@ async function pageOperation(operation, a = {}) {
     for (const el of candidates) {
       if (marks.length >= maxMarks) break;
       if (isOverlay(el)) continue;
-      const style = getComputedStyle(el);
+      const style = styleOf(el);
       const r = el.getBoundingClientRect();
       if (!visible(el, style, r) || !inViewport(el, r)) continue;
       if (r.width < 6 || r.height < 6) continue;
@@ -1009,9 +1682,18 @@ async function pageOperation(operation, a = {}) {
     const res = await waitForCondition(() => {
       try {
         const el = one();
-        if (el.disabled || el.getAttribute('aria-disabled') === 'true') throw Error('Element is disabled');
+        const dis = findDisabledBlocker(el);
+        if (dis) {
+          const isFs = dis.type === 'fieldset-disabled';
+          throw actionError('Element is disabled', {
+            reason: 'disabled',
+            blockerRef: isFs ? ref(dis.el) : null,
+            blockerType: dis.type,
+            suggestedAction: isFs ? 'Enable parent fieldset.' : 'Satisfy prerequisites first.',
+          });
+        }
         const clickPoint = actionable(el, a.checkOcclusion !== false);
-        return { ...describe(el), clickPoint };
+        return { ...describe(el), clickPoint, ...(state.lastHealed ? { healed: state.lastHealed } : {}) };
       } catch (err) {
         const msg = String(err.message || err);
         if (msg.includes('Stale element') || msg.includes('disabled') || msg.includes('Ambiguous') || msg.includes('pointer-events')) {
@@ -1183,10 +1865,10 @@ async function pageOperation(operation, a = {}) {
       if (!el.isConnected) return undefined;
       const current = readFrom(el);
       if ((a.equals !== undefined && current === a.equals) || (a.equals === undefined && current !== before)) {
-        return { verified: true, before, current };
+        return { verified: true, before, current, settleReason: a.equals !== undefined ? 'value_matched' : 'value_changed' };
       }
       return undefined;
-    }, timeoutMs);
+    }, timeoutMs, 40);
     if (!res) throw Error('Timed out waiting for element change');
     return res;
   }
@@ -1452,7 +2134,7 @@ async function pageOperation(operation, a = {}) {
       const res = await pageOperation(st.operation, st.args || {});
       if (res && res.__maxError) {
         hadError = true;
-        out.push({ index: i, operation: st.operation, ok: false, error: res.__maxError });
+        out.push({ index: i, operation: st.operation, ok: false, error: res.__maxError, ...(res.__maxHint ? { hint: res.__maxHint } : {}) });
         if (a.stopOnError !== false) break;
       } else {
         out.push({ index: i, operation: st.operation, ok: true, result: res });
@@ -1538,7 +2220,7 @@ async function pageOperation(operation, a = {}) {
       : Array.from(scope.querySelectorAll('input,textarea,select,[contenteditable]'));
     const controls = rawCtrls.filter(el => {
       if (el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return false;
-      return !isOverlay(el) && visible(el) && !el.disabled;
+      return !isOverlay(el) && visible(el) && !findInertAncestor(el) && !findDisabledBlocker(el);
     });
     const RU_SUFFIX = /(ами|ями|ого|его|ому|ему|ой|ую|ий|ый|ое|ая|яя|ые|ие|ть|а|я|у|ю|о|е|и|ы)$/;
     const normTokens = s => (String(s || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).map(w => w.length >= 5 ? w.replace(RU_SUFFIX, '') : w);
@@ -1591,11 +2273,15 @@ async function pageOperation(operation, a = {}) {
           el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
           filled.push({ key, ref: ref(el), selectedValue: opt.value });
         } else {
-          if (el.readOnly) throw Error('Element is read-only');
+          if (el.readOnly) throw actionError('Element is read-only', { reason: 'readonly', blockerRef: null, suggestedAction: 'Target is read-only; find editable field.' });
           el.focus?.({ preventScroll: true });
           const strVal = String(val ?? '');
           if (el.isContentEditable) {
-            el.textContent = strVal;
+            let allowed = true;
+            if (typeof InputEvent === 'function') {
+              allowed = el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, composed: true, cancelable: true, inputType: 'insertText', data: strVal })) !== false;
+            }
+            if (allowed) el.textContent = strVal;
             el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: strVal }));
           } else {
             const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -1850,6 +2536,31 @@ async function pageOperation(operation, a = {}) {
       truncated = true;
     }
     return { title: document.title, url: location.href, truncated, length: fullLen, markdown: md };
+  }
+
+  if (operation === 'settle_probe') {
+    const root = document.documentElement || document.body;
+    let st = window.__maxSettleProbe;
+    if (!st) {
+      st = { mutations: 0, layoutDelta: 0, obs: null };
+      if (typeof MutationObserver !== 'undefined' && root) {
+        try {
+          st.obs = new MutationObserver(list => {
+            st.mutations += list.length;
+            for (const rec of list) {
+              if (rec.type === 'childList' && (rec.addedNodes?.length || rec.removedNodes?.length)) st.layoutDelta += 1;
+              else if (rec.type === 'attributes' && /^(class|style|hidden|open|disabled)$/.test(rec.attributeName || '')) st.layoutDelta += 1;
+            }
+          });
+          st.obs.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
+        } catch {}
+      }
+      window.__maxSettleProbe = st;
+    }
+    const res = a.reset ? { mutations: 0, layoutDelta: 0 } : { mutations: st.mutations, layoutDelta: st.layoutDelta };
+    st.mutations = 0;
+    st.layoutDelta = 0;
+    return res;
   }
 
   if (operation === 'observe_quiet') {
@@ -2654,9 +3365,10 @@ async function pageOperation(operation, a = {}) {
   }
 
   const el = one();
-  if (operation === 'describe') return describe(el);
+  const healedMeta = state.lastHealed ? { healed: state.lastHealed } : {};
+  if (operation === 'describe') return { ...describe(el), ...healedMeta };
   if (operation === 'get_styles') {
-    const style = getComputedStyle(el);
+    const style = styleOf(el);
     const props = Array.isArray(a.properties) && a.properties.length ? a.properties : [
       'display', 'position', 'visibility', 'opacity', 'zIndex', 'width', 'height',
       'padding', 'margin', 'color', 'backgroundColor', 'fontSize', 'fontFamily',
@@ -2681,7 +3393,7 @@ async function pageOperation(operation, a = {}) {
   }
 
   const clickPoint = actionable(el, operation === 'click' && a.checkOcclusion !== false);
-  if (operation === 'focus') { el.focus(); return { verified: el.getRootNode().activeElement === el }; }
+  if (operation === 'focus') { el.focus(); return { verified: el.getRootNode().activeElement === el, ...healedMeta }; }
   if (operation === 'click') {
     const before = describe(el);
     el.click();
@@ -2693,14 +3405,25 @@ async function pageOperation(operation, a = {}) {
       after: el.isConnected ? describe(el) : null,
       verified: !!a.expect,
       note: a.expect ? undefined : 'Click dispatched; supply expect to verify a page outcome',
+      ...healedMeta,
     };
   }
   if (operation === 'fill') {
-    if (el.readOnly) throw Error('Element is read-only');
+    if (el.readOnly) {
+      throw actionError('Element is read-only', {
+        reason: 'readonly',
+        blockerRef: null,
+        suggestedAction: 'Target is read-only; find editable field.',
+      });
+    }
     el.focus?.({ preventScroll: true });
     const prevValue = el.isContentEditable ? el.textContent : el.value;
     if (el.isContentEditable) {
-      el.textContent = a.value;
+      let allowed = true;
+      if (typeof InputEvent === 'function') {
+        allowed = el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, composed: true, cancelable: true, inputType: 'insertText', data: a.value })) !== false;
+      }
+      if (allowed) el.textContent = a.value;
       el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: a.value }));
     } else {
       if (el.tagName === 'INPUT' && ['file', 'checkbox', 'radio', 'button', 'submit', 'reset', 'hidden'].includes(el.type)) throw Error('Use upload_files or set_checked for this input type');
@@ -2715,7 +3438,11 @@ async function pageOperation(operation, a = {}) {
     const actual = el.isContentEditable ? el.textContent : el.value;
     if (actual !== a.value) {
       if (a.strict === true || (actual === prevValue && a.value !== prevValue)) {
-        throw Error('Value verification failed: page rejected or changed the value');
+        throw actionError('Value verification failed: page rejected or changed the value', {
+          reason: 'value_rejected',
+          blockerRef: null,
+          suggestedAction: 'Verify mask/validator rules or input focus.',
+        });
       }
       const sensitive = isSensitive(el);
       return {
@@ -2724,9 +3451,10 @@ async function pageOperation(operation, a = {}) {
         requestedValue: sensitive ? '[redacted]' : a.value,
         actualValue: sensitive ? '[redacted]' : actual,
         element: describe(el),
+        ...healedMeta,
       };
     }
-    return { verified: true, element: describe(el) };
+    return { verified: true, element: describe(el), ...healedMeta };
   }
   if (operation === 'select_option') {
     if (el.tagName !== 'SELECT') throw Error('Expected select');
@@ -2745,7 +3473,7 @@ async function pageOperation(operation, a = {}) {
     el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
     await tick(16);
     if (el.value !== match.value) throw Error('Selected value verification failed');
-    return { verified: true, selectedValue: match.value, selectedText: normalize(match.textContent), element: describe(el) };
+    return { verified: true, selectedValue: match.value, selectedText: normalize(match.textContent), element: describe(el), ...healedMeta };
   }
   if (operation === 'set_checked') {
     if (el.tagName !== 'INPUT' || !['checkbox', 'radio'].includes(el.type)) throw Error('Expected checkbox or radio');
@@ -2755,11 +3483,14 @@ async function pageOperation(operation, a = {}) {
     if (el.checked !== a.checked) el.click();
     await tick(16);
     if (el.checked !== a.checked) throw Error('Checked state verification failed');
-    return { verified: true, element: describe(el) };
+    return { verified: true, element: describe(el), ...healedMeta };
   }
   throw Error('Unknown page operation: ' + operation);
  } catch (error) {
-  return { __maxError: String(error.message || error) };
+  return {
+    __maxError: String(error.message || error),
+    ...(error && error.__maxHint ? { __maxHint: error.__maxHint } : {}),
+  };
  }
 }
 if (typeof document !== 'undefined') {

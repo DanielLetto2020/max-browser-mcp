@@ -628,6 +628,132 @@ test('computeSnapshotDiff includes @@ parent context header for nested additions
  assert.ok(delta.tree.includes('+  button "Checkout"'));
 });
 
+test('computeSnapshotDiff tracks Merkle parent across two containers at same indent',async()=>{
+ const s=setup([{id:1,url:'https://example.com'}]);
+ const diff=vm.runInContext('computeSnapshotDiff',s.context);
+ // Verify parseEntries pushes onto stack so nested parentHash != 0x811c9dc5 and parentLabel is accurate
+ const diffSrc=diff.toString();
+ const parseFn=new Function(`const stripRef=line=>line.replace(/\\s+\\[[^\\]]+\\]/,'');const indentOf=line=>line.length-line.trimStart().length;const fnv=(h,s)=>{let x=h>>>0;for(let i=0;i<s.length;i++){x^=s.charCodeAt(i);x=Math.imul(x,0x01000193)>>>0;}return x;};${diffSrc.match(/const parseEntries = lines => \{[\s\S]*?\n  \};/)[0]}\nreturn parseEntries;`)();
+ const parsed=parseFn([
+  'region "Alpha" [a-1]',
+  '  region "Inner" [a-2]',
+  '    group "Deep" [a-3]',
+  '      button "Save" [a-4]',
+  'region "Beta" [a-5]',
+  '  button "Save" [a-6]',
+  '    span "Badge" [a-7]',
+  '  button "Delete" [a-8]',
+ ]);
+ assert.equal(parsed.entries[0].parentHash,0x811c9dc5);
+ assert.equal(parsed.entries[0].parentLabel,'');
+ assert.notEqual(parsed.entries[1].parentHash,0x811c9dc5);
+ assert.equal(parsed.entries[1].parentLabel,'Alpha');
+ assert.notEqual(parsed.entries[2].parentHash,0x811c9dc5);
+ assert.equal(parsed.entries[2].parentLabel,'Inner');
+ assert.notEqual(parsed.entries[3].parentHash,0x811c9dc5);
+ assert.equal(parsed.entries[3].parentLabel,'Deep');
+ assert.equal(parsed.entries[4].parentHash,0x811c9dc5);
+ assert.notEqual(parsed.entries[5].parentHash,0x811c9dc5);
+ assert.equal(parsed.entries[5].parentLabel,'Beta');
+ assert.notEqual(parsed.entries[5].parentHash,parsed.entries[3].parentHash);
+ assert.notEqual(parsed.entries[6].parentHash,0x811c9dc5);
+ assert.equal(parsed.entries[6].parentLabel,'Save');
+ assert.equal(parsed.entries[7].parentHash,parsed.entries[5].parentHash);
+ assert.equal(parsed.entries[7].parentLabel,'Beta');
+
+ // 1) Move identical child between two containers at the same indent level
+ const movePrev=[
+  'region "Alpha" [a-1]',
+  '  button "Save" [a-2]',
+  'region "Beta" [a-3]',
+  '  button "Cancel" [a-4]',
+ ];
+ const moveCurr=[
+  'region "Alpha" [b-1]',
+  'region "Beta" [b-3]',
+  '  button "Cancel" [b-4]',
+  '  button "Save" [b-2]',
+ ];
+ const moveDiff=diff(movePrev,moveCurr);
+ assert.equal(moveDiff.removedCount,1);
+ assert.equal(moveDiff.addedCount,1);
+ assert.equal(moveDiff.modifiedCount,0);
+ assert.ok(moveDiff.lines.some(l=>l.startsWith('@@ in region "Beta"')));
+ assert.ok(moveDiff.lines.some(l=>l.startsWith('+   button "Save"')));
+ assert.ok(moveDiff.lines.some(l=>l.startsWith('-   button "Save"')));
+
+ // 2) Local state change in only one container keeps the other container unchanged
+ const statePrev=[
+  'region "Alpha" [a-1]',
+  '  checkbox "Agree" [a-2]',
+  '  button "Save" [a-3]',
+  'region "Beta" [a-4]',
+  '  checkbox "Agree" [a-5]',
+  '  button "Save" [a-6]',
+ ];
+ const stateCurr=[
+  'region "Alpha" [b-1]',
+  '  checkbox "Agree" [b-2]',
+  '  button "Save" [b-3]',
+  'region "Beta" [b-4]',
+  '  checkbox "Agree" checked [b-5]',
+  '  button "Save" [b-6]',
+ ];
+ const stateDiff=diff(statePrev,stateCurr);
+ assert.equal(stateDiff.modifiedCount,1);
+ assert.equal(stateDiff.addedCount,0);
+ assert.equal(stateDiff.removedCount,0);
+ assert.equal(stateDiff.unchangedCount,5);
+ assert.ok(stateDiff.lines.some(l=>l.startsWith('~ checkbox "Agree" -> checkbox "Agree" checked')));
+
+ // 3) Insert and delete among >=3 duplicate roles isolated to one container
+ const dupBase=[
+  'region "Alpha" [a-1]',
+  '  button "Item" [a-2]',
+  '  button "Item" [a-3]',
+  '  button "Item" [a-4]',
+  'region "Beta" [a-5]',
+  '  button "Item" [a-6]',
+  '  button "Item" [a-7]',
+  '  button "Item" [a-8]',
+ ];
+ const dupIns=diff(dupBase,[
+  ...dupBase.slice(0,4),
+  '  button "Item" [b-9]',
+  ...dupBase.slice(4),
+ ]);
+ assert.equal(dupIns.addedCount,1);
+ assert.equal(dupIns.removedCount,0);
+ assert.equal(dupIns.modifiedCount,0);
+ assert.ok(dupIns.lines.some(l=>l.startsWith('@@ in region "Alpha"')));
+
+ const dupDel=diff(
+  [
+   'region "Alpha" [a-1]',
+   '  button "One" [a-2]',
+   '  button "Two" [a-3]',
+   '  button "Three" [a-4]',
+   'region "Beta" [a-5]',
+   '  button "One" [a-6]',
+   '  button "Two" [a-7]',
+   '  button "Three" [a-8]',
+  ],
+  [
+   'region "Alpha" [b-1]',
+   '  button "One" [b-2]',
+   '  button "Three" [b-4]',
+   'region "Beta" [b-5]',
+   '  button "One" [b-6]',
+   '  button "Two" [b-7]',
+   '  button "Three" [b-8]',
+  ]
+ );
+ assert.equal(dupDel.removedCount,1);
+ assert.equal(dupDel.addedCount,0);
+ assert.equal(dupDel.modifiedCount,0);
+ assert.equal(dupDel.unchangedCount,7);
+});
+
 test('recorder_control and extension_reload work via messages and API',async()=>{
  const s=setup([{id:1,url:'https://app.test'}]);
  const st1=await s.execute('recorder_control',{action:'start',tabId:1});
@@ -1051,4 +1177,110 @@ test('indicators hide on client disconnect, native port disconnect, pause, and i
  for(const fn of portListeners.onDisconnect)fn();
  await new Promise(r=>setTimeout(r,30));
  assert.ok(s.calls.some(c=>c[0]==='sendMessage'&&c[1]===1&&c[2]==='HIDE_AGENT_INDICATORS'));
+});
+
+test('checkSafetyPolicy and urlHost block protocol-relative //evil.com bypass',async()=>{
+ const s=setup([{id:1,url:'https://app.test'}]);
+ await s.context.updateSafetyConfig({blockedDomains:['evil.com'],allowedDomains:[]});
+ await assert.rejects(s.execute('navigate',{tabId:1,url:'//evil.com/phish'}),/blocked/);
+ await assert.rejects(s.execute('navigate',{tabId:1,url:'  //evil.com/phish'}),/blocked/);
+ await s.context.updateSafetyConfig({blockedDomains:[],allowedDomains:['app.test']});
+ await assert.rejects(s.execute('navigate',{tabId:1,url:'//evil.com/phish'}),/allowedDomains/);
+ assert.equal(s.context.urlHost('/local/path'),'');
+ assert.equal(s.context.urlHost('//evil.com/x'),'evil.com');
+});
+
+test('wait_page state=settled isolates GraphQL ops, handles long-poll and falls back without diagnostics',async()=>{
+ const s=setup([{id:1,url:'https://app.test'}]);
+ s.chrome.tabs.sendMessage=async(tabId,msg)=>{
+  if(msg?.type==='MAX_PAGE_OP'&&msg.operation==='settle_probe')return {ok:true,result:{mutations:0,layoutDelta:0}};
+  if(msg?.type==='MAX_PAGE_OP'&&msg.operation==='observe_quiet')return {ok:true,result:{settled:true,quietMs:100,mutations:2}};
+  return {ok:true};
+ };
+ // Fallback without diagnostics attached
+ const domOnly=await s.execute('wait_page',{tabId:1,state:'settled',idleMs:100,timeoutMs:400});
+ assert.equal(domOnly.verified,true);
+ assert.equal(domOnly.state,'settled');
+ assert.equal(domOnly.settleReason,'settled_dom_only');
+
+ // With diagnostics: periodic GraphQL Ping filtered, real GetOrders stays active
+ s.chrome.debugger.sendCommand=async(_,name)=>{
+  if(name==='Page.getFrameTree')return {frameTree:{frame:{id:'main-f'}}};
+  return {};
+ };
+ await s.execute('diagnostics_start',{tabId:1});
+ const ds=vm.runInContext('diagnosticSessions.get(1)',s.context);
+ const origVmNow=vm.runInContext('Date.now',s.context);
+ s.context.__fakeNow=10000;
+ vm.runInContext('Date.now=()=>globalThis.__fakeNow',s.context);
+ try{
+  const fire=s.listeners.debugEvent;
+  for(let i=0;i<3;i++){
+   s.context.__fakeNow=10000+i*500;
+   for(const fn of fire)fn({tabId:1},'Network.requestWillBeSent',{requestId:`ping${i}`,request:{url:'https://app.test/graphql',method:'POST',postData:'{"operationName":"Ping"}'},type:'Fetch'});
+   s.context.__fakeNow+=40;
+   for(const fn of fire)fn({tabId:1},'Network.loadingFinished',{requestId:`ping${i}`,encodedDataLength:10});
+  }
+  s.context.__fakeNow=11500; // flush all 3 Ping outcomes into noise history at matching 500ms period
+  for(const fn of fire)fn({tabId:1},'Network.requestWillBeSent',{requestId:'ping3',request:{url:'https://app.test/graphql',method:'POST',postData:'{"operationName":"Ping"}'},type:'Fetch'});
+  assert.equal(ds.noiseFilter.effectiveInflight(s.context.__fakeNow,true).filtered,1);
+  assert.equal(ds.noiseFilter.effectiveInflight(s.context.__fakeNow,true).active,0);
+  // Real distinct GraphQL operation must NOT be suppressed
+  for(const fn of fire)fn({tabId:1},'Network.requestWillBeSent',{requestId:'ord1',request:{url:'https://app.test/graphql',method:'POST',postData:'{"operationName":"GetOrders"}'},type:'Fetch'});
+  assert.equal(ds.noiseFilter.effectiveInflight(s.context.__fakeNow,true).active,1);
+  for(const fn of fire)fn({tabId:1},'Network.loadingFinished',{requestId:'ord1',encodedDataLength:50});
+  // Long-running stream ignored once >= longPollMs
+  for(const fn of fire)fn({tabId:1},'Network.requestWillBeSent',{requestId:'stream1',request:{url:'https://app.test/api/stream',method:'GET'},type:'Fetch'});
+  s.context.__fakeNow=12800;
+  assert.equal(ds.noiseFilter.effectiveInflight(s.context.__fakeNow,true).active,0);
+  assert.equal(ds.noiseFilter.effectiveInflight(s.context.__fakeNow,true).filtered,2);
+  // React 250ms debounce keeps periodic endpoint active
+  for(let i=0;i<3;i++){
+   const t0=20000+i*800;
+   ds.noiseFilter.onRequest(`sync${i}`,'https://app.test/api/sync',t0,'POST','');
+   ds.noiseFilter.onFinish(`sync${i}`,t0+50);
+   ds.noiseFilter.onDomActivity(5,1,t0+300); // 250ms later
+  }
+  ds.noiseFilter.onRequest('sync3','https://app.test/api/sync',22400,'POST','');
+  assert.equal(ds.noiseFilter.effectiveInflight(22425,true).active,1);
+ }finally{s.context.__origVmNow=origVmNow;vm.runInContext('Date.now=globalThis.__origVmNow;delete globalThis.__origVmNow;delete globalThis.__fakeNow;',s.context);}
+ ds.noiseFilter.reset();
+ const settled=await s.execute('wait_page',{tabId:1,state:'settled',idleMs:0,timeoutMs:400});
+ assert.equal(settled.verified,true);
+ assert.equal(settled.state,'settled');
+ assert.ok(['focus_settled_idle','focus_settled_after_activity'].includes(settled.settleReason));
+});
+
+test('single-flight CDP attach dedupes concurrent calls, redactBody masks split secrets, and safety blocks dangerous schemes',async()=>{
+ const s=setup([{id:1,url:'https://allowed.test/app'}]);
+ let attachCount=0;
+ const origAttach=s.chrome.debugger.attach;
+ s.chrome.debugger.attach=async(target,ver)=>{
+  attachCount++;
+  await new Promise(r=>setTimeout(r,20));
+  return origAttach(target,ver);
+ };
+ await Promise.all([
+  s.context.withDebugger(1,async()=>'a',false,{leaseMs:5000}),
+  s.context.withDebugger(1,async()=>'b',false,{leaseMs:5000}),
+  s.context.withDebugger(1,async()=>'c',false,{leaseMs:5000}),
+ ]);
+ assert.equal(attachCount,1);
+ await s.context.releaseDebuggerLeases();
+
+ const raw=[
+  'Authorization: ' + 'Bas' + 'ic dXNlcjpwYXNzMTIzNDU2',
+  'x-api-key: ' + 'supersecretkeyvalue',
+  'gh=' + 'gh' + 'p_1234567890abcdef123456',
+  'ai=' + 'sk' + '-proj-1234567890abcdef123456',
+ ].join('\n');
+ const redacted=s.context.redactBody(raw);
+ for(const needle of ['dXNlcjpwYXNzMTIzNDU2','supersecretkeyvalue','gh'+'p_1234567890abcdef123456','sk'+'-proj-1234567890abcdef123456']){
+  assert.ok(!redacted.includes(needle),`secret leaked: ${needle.slice(0,6)}`);
+ }
+
+ await s.context.updateSafetyConfig({blockedDomains:['evil.test']});
+ for(const badUrl of ['file:///etc/hosts','javascript:alert(1)','data:text/html,hi']){
+  await assert.rejects(s.context.checkSafetyPolicy('navigate',1,badUrl),/Scheme blocked/);
+ }
 });

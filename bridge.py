@@ -1,5 +1,6 @@
 #!/usr/bin/python3
-import base64,math,os,re,sys,json,socket,struct,threading,time,uuid
+import base64,math,os,re,selectors,sys,json,socket,struct,threading,time,uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 BASE=Path(__file__).resolve().parent
@@ -49,130 +50,499 @@ def read_exact(stream,n):
   data+=chunk
  return data
 
+def _clamp_timeout(raw):
+ try:
+  t=float(raw)
+ except (TypeError,ValueError):
+  return 45.0
+ if not math.isfinite(t) or t<=0:return 45.0
+ return max(0.05,min(180.0,t))
+
+class _ConnBuf:
+ def __init__(self,fd,read_fn,write_fn,close_fn,mode,max_frame_bytes,max_queue_bytes,max_read_per_tick=131072,max_write_per_tick=131072,max_frames_per_tick=16):
+  self.fd=fd;self.read_fn=read_fn;self.write_fn=write_fn;self.close_fn=close_fn;self.mode=mode
+  self.max_frame_bytes=max_frame_bytes;self.max_queue_bytes=max_queue_bytes
+  self.max_read_per_tick=max_read_per_tick;self.max_write_per_tick=max_write_per_tick;self.max_frames_per_tick=max_frames_per_tick
+  self.rbuf=bytearray();self.wqueue=deque();self.woff=0;self.wbytes=0;self.closed=False
+  self.is_presence=False;self.client_id='';self.more_read=False
+ def enqueue_raw(self,data):
+  if self.wbytes+len(data)>self.max_queue_bytes:return False
+  self.wqueue.append(data);self.wbytes+=len(data);return True
+ def enqueue_line(self,payload_bytes):
+  return self.enqueue_raw(payload_bytes+b'\n')
+ def enqueue_prefixed(self,payload_bytes):
+  hdr=struct.pack('<I',len(payload_bytes))
+  if self.wbytes+4+len(payload_bytes)>self.max_queue_bytes:return False
+  self.wqueue.append(hdr);self.wqueue.append(payload_bytes);self.wbytes+=4+len(payload_bytes);return True
+ def flush(self):
+  sent_total=0
+  while self.wqueue and sent_total<self.max_write_per_tick:
+   head=self.wqueue[0];mv=memoryview(head)
+   rem=min(len(mv)-self.woff,self.max_write_per_tick-sent_total)
+   try:sent=self.write_fn(mv[self.woff:self.woff+rem])
+   except BlockingIOError:return True
+   except OSError:self.closed=True;return False
+   if not sent:self.closed=True;return False
+   self.woff+=sent;self.wbytes-=sent;sent_total+=sent
+   if self.woff>=len(mv):self.wqueue.popleft();self.woff=0
+  return True
+ def read_frames(self):
+  self.more_read=False;got_total=0;hit_read_quota=False
+  while got_total<self.max_read_per_tick:
+   want=min(65536,self.max_read_per_tick-got_total)
+   try:data=self.read_fn(want)
+   except BlockingIOError:break
+   except OSError:self.closed=True;return []
+   if not data:self.closed=True;break
+   self.rbuf.extend(data);got_total+=len(data)
+   if len(self.rbuf)>self.max_frame_bytes+4:self.closed=True;return []
+  else:
+   hit_read_quota=(not self.closed)
+  frames=[];has_full_next=False
+  if self.mode=='prefixed':
+   off=0;blen=len(self.rbuf)
+   while blen-off>=4 and len(frames)<self.max_frames_per_tick:
+    sz=struct.unpack_from('<I',self.rbuf,off)[0]
+    if sz>self.max_frame_bytes:self.closed=True;break
+    if blen-off<4+sz:break
+    frames.append(bytes(memoryview(self.rbuf)[off+4:off+4+sz]));off+=4+sz
+   if off:del self.rbuf[:off]
+   if not self.closed and len(frames)>=self.max_frames_per_tick and len(self.rbuf)>=4:
+    nxt_sz=struct.unpack_from('<I',self.rbuf,0)[0]
+    if nxt_sz<=self.max_frame_bytes and 4+nxt_sz<=len(self.rbuf):has_full_next=True
+  else:
+   start=0
+   while len(frames)<self.max_frames_per_tick:
+    nl=self.rbuf.find(b'\n',start)
+    if nl<0:break
+    if nl>start:frames.append(bytes(memoryview(self.rbuf)[start:nl]))
+    start=nl+1
+   if start:del self.rbuf[:start]
+   if not self.closed and len(frames)>=self.max_frames_per_tick and self.rbuf.find(b'\n')>=0:
+    has_full_next=True
+  self.more_read=(not self.closed) and (hit_read_quota or has_full_next)
+  return frames
+
+class SelectorsIpcBroker:
+ """Single-threaded selectors.DefaultSelector IPC broker with HoL quotas, epoch & leak fixes."""
+ def __init__(self,sock_path,in_fd,out_fd,max_pending=256,max_per_client=64,max_frame_bytes=32*1024*1024,max_queue_bytes=64*1024*1024,max_chunk_total=128,max_chunk_age=10.0,max_read_per_tick=131072,max_write_per_tick=131072,max_frames_per_tick=16):
+  self.sock_path=sock_path;self.sel=selectors.DefaultSelector()
+  self.srv=socket.socket(socket.AF_UNIX);self.srv.bind(sock_path);os.chmod(sock_path,0o600)
+  self.srv.listen(64);self.srv.setblocking(False);self.bound_ino=os.stat(sock_path).st_ino
+  self.max_frame_bytes=max_frame_bytes;self.max_queue_bytes=max_queue_bytes
+  self.max_read_per_tick=max_read_per_tick;self.max_write_per_tick=max_write_per_tick;self.max_frames_per_tick=max_frames_per_tick
+  os.set_blocking(in_fd,False);os.set_blocking(out_fd,False)
+  self.nat_in=_ConnBuf(in_fd,lambda n:os.read(in_fd,n),lambda m:0,lambda:None,'prefixed',max_frame_bytes,max_queue_bytes,max_read_per_tick,max_write_per_tick,max_frames_per_tick)
+  self.nat_out=_ConnBuf(out_fd,lambda n:b'',lambda m:os.write(out_fd,m),lambda:None,'prefixed',max_frame_bytes,max_queue_bytes,max_read_per_tick,max_write_per_tick,max_frames_per_tick)
+  self.sel.register(self.srv,selectors.EVENT_READ,'accept')
+  self.sel.register(in_fd,selectors.EVENT_READ,self.nat_in)
+  # EVENT_WRITE регистрируется динамически в _update_nat_interest() только при непустой wqueue
+  self.same_nat_fd=(out_fd==in_fd)
+  self.epoch=1;self.max_pending=max_pending;self.max_per_client=max_per_client
+  self.max_chunk_total=max_chunk_total;self.max_chunk_age=max_chunk_age
+  self.clients={};self.pending={};self.per_client={};self.chunks={};self.native_closed=False
+  self._next_sweep=0.0;self._next_deadline=float('inf')
+  self.dropped_stale=0;self.dropped_orphan=0;self.evicted_on_disconnect=0;self.drained_on_native_drop=0;self.backpressure_rejects=0
+  self.stop_ev=threading.Event()
+ def _update_nat_interest(self):
+  if self.native_closed:return
+  if self.same_nat_fd:
+   ev=selectors.EVENT_READ|(selectors.EVENT_WRITE if self.nat_out.wqueue else 0)
+   try:
+    if self.sel.get_key(self.nat_in.fd).events!=ev:self.sel.modify(self.nat_in.fd,ev,self.nat_in)
+   except (KeyError,ValueError):pass
+  else:
+   try:
+    if self.nat_out.wqueue:
+     if self.nat_out.fd not in self.sel.get_map():self.sel.register(self.nat_out.fd,selectors.EVENT_WRITE,self.nat_out)
+    else:
+     if self.nat_out.fd in self.sel.get_map():self.sel.unregister(self.nat_out.fd)
+   except (KeyError,ValueError):pass
+ def _update_client_interest(self,cb):
+  if cb.closed:return
+  ev=selectors.EVENT_READ|(selectors.EVENT_WRITE if cb.wqueue else 0)
+  try:
+   if self.sel.get_key(cb.fd).events!=ev:self.sel.modify(cb.fd,ev,cb)
+  except (KeyError,ValueError):pass
+ def _cleanup_socket(self):
+  try:
+   if Path(self.sock_path).exists() and os.stat(self.sock_path).st_ino==self.bound_ino:Path(self.sock_path).unlink()
+  except OSError:pass
+ def _close_client(self,cb):
+  try:self.sel.unregister(cb.fd)
+  except (KeyError,ValueError):pass
+  try:cb.close_fn()
+  except OSError:pass
+  self.clients.pop(cb.fd,None)
+  if cb.is_presence and cb.client_id and not self.native_closed:
+   disc=json.dumps({'id':uuid.uuid4().hex,'name':'_client_disconnect','arguments':{},'clientId':cb.client_id,'epoch':self.epoch}).encode()
+   self.nat_out.enqueue_prefixed(disc);self._update_nat_interest()
+  for mid in [k for k,v in self.pending.items() if v[1] is cb]:
+   ep=self.pending.pop(mid)[0];self.chunks.pop((ep,mid),None);self.evicted_on_disconnect+=1
+  self.per_client.pop(cb.fd,None)
+ def _drain_on_native_disconnect(self):
+  if self.native_closed:return
+  self.native_closed=True;self.epoch+=1
+  for mid,(_,cb,_) in list(self.pending.items()):
+   cb.enqueue_line(json.dumps({'id':mid,'error':'native_port_disconnected','epoch':self.epoch}).encode())
+   self._update_client_interest(cb);self.drained_on_native_drop+=1
+  self.pending.clear();self.per_client.clear();self.chunks.clear();self._next_deadline=float('inf')
+  deadline=time.monotonic()+0.2
+  for cb in list(self.clients.values()):
+   while cb.wqueue and not cb.closed and time.monotonic()<deadline:
+    cb.flush()
+    if cb.wqueue and not cb.closed:
+     import select
+     try:select.select([],[cb.fd],[],0.01)
+     except (OSError,ValueError):break
+ def _pop_pending(self,mid):
+  item=self.pending.pop(mid,None)
+  if item is not None:
+   fd=item[1].fd;cnt=self.per_client.get(fd,1)-1
+   if cnt<=0:self.per_client.pop(fd,None)
+   else:self.per_client[fd]=cnt
+  return item
+ def _sweep(self,now):
+  if now<self._next_sweep and now<self._next_deadline:return
+  self._next_sweep=now+0.1
+  if self.pending:
+   expired=[k for k,v in self.pending.items() if v[2]<=now]
+   for mid in expired:
+    item=self._pop_pending(mid)
+    if item is not None:
+     self.chunks.pop((item[0],mid),None)
+     item[1].enqueue_line(json.dumps({'id':mid,'error':'Chrome did not respond'}).encode())
+     self._update_client_interest(item[1])
+   self._next_deadline=min((v[2] for v in self.pending.values()),default=float('inf'))
+  else:
+   self._next_deadline=float('inf')
+  if self.chunks:
+   stale=[k for k,v in self.chunks.items() if (now-v[4])>self.max_chunk_age or k[0]!=self.epoch]
+   for ck in stale:self.chunks.pop(ck,None)
+ def _on_client_frame(self,cb,raw):
+  try:m=json.loads(raw)
+  except Exception as e:
+   cb.enqueue_line(json.dumps({'error':str(e)}).encode());self._update_client_interest(cb);return
+  if m.get('_presence') is True:
+   cb.is_presence=True;cb.client_id=str(m.get('clientId') or '')
+   cb.enqueue_line(b'{"ok":true}');self._update_client_interest(cb);return
+  if self.native_closed:
+   cb.enqueue_line(b'{"error":"native_disconnected"}');self._update_client_interest(cb);return
+  per_cli=self.per_client.get(cb.fd,0)
+  if len(self.pending)>=self.max_pending or per_cli>=self.max_per_client:
+   self.backpressure_rejects+=1;cb.enqueue_line(b'{"error":"backpressure_limit"}');self._update_client_interest(cb);return
+  key=uuid.uuid4().hex;timeout_sec=_clamp_timeout(m.pop('timeoutSec',45))
+  dl=time.monotonic()+timeout_sec
+  m['id']=key;m['epoch']=self.epoch
+  self.pending[key]=(self.epoch,cb,dl)
+  self.per_client[cb.fd]=per_cli+1
+  if dl<self._next_deadline:self._next_deadline=dl
+  if not self.nat_out.enqueue_prefixed(json.dumps(m).encode()):
+   self._pop_pending(key);self.backpressure_rejects+=1
+   cb.enqueue_line(b'{"error":"native_queue_full"}');self._update_client_interest(cb)
+  else:
+   self._update_nat_interest()
+ def _on_native_frame(self,raw):
+  try:m=json.loads(raw)
+  except Exception:return
+  ep=m.get('epoch')
+  if ep is not None and ep!=self.epoch:self.dropped_stale+=1;return
+  mid=m.get('id')
+  item=self.pending.get(mid)
+  if item is None:self.dropped_orphan+=1;return
+  req_ep=item[0]
+  if '__chunk' not in m:
+   self._pop_pending(mid);self.chunks.pop((req_ep,mid),None)
+   if item[1].enqueue_line(raw):self._update_client_interest(item[1])
+   return
+  idx=m.get('__chunk');total=m.get('__total')
+  if not isinstance(idx,int) or not isinstance(total,int) or total<=0 or total>self.max_chunk_total or idx<0 or idx>=total:
+   self.dropped_orphan+=1;return
+  ck=(req_ep,mid);entry=self.chunks.get(ck)
+  if entry is None or entry[3]!=total:
+   entry=[[False]*total,[None]*total,0,total,time.monotonic()];self.chunks[ck]=entry
+  if not entry[0][idx]:
+   entry[0][idx]=True;entry[1][idx]=m.get('data','').encode('utf-8');entry[2]+=1
+  if entry[2]==entry[3]:
+   assembled=bytearray()
+   for part in entry[1]:assembled.extend(part)
+   self.chunks.pop(ck,None);self._pop_pending(mid)
+   if item[1].enqueue_line(bytes(assembled)):self._update_client_interest(item[1])
+ def serve(self,exit_on_native_close=True):
+  try:
+   more_work=False
+   while not self.stop_ev.is_set() and not self.native_closed:
+    now=time.monotonic()
+    timeout=0.0 if more_work else 0.05
+    if not more_work and self.pending and self._next_deadline<float('inf'):
+     timeout=max(0.0,min(0.05,self._next_deadline-now))
+    more_work=False
+    for key,mask in self.sel.select(timeout=timeout):
+     if key.data=='accept':
+      for _ in range(16):
+       try:c,_=self.srv.accept()
+       except (BlockingIOError,OSError):break
+       c.setblocking(False)
+       cb=_ConnBuf(c,c.recv,c.send,c.close,'line',self.max_frame_bytes,self.max_queue_bytes,self.max_read_per_tick,self.max_write_per_tick,self.max_frames_per_tick)
+       self.clients[c.fileno()]=cb;self.sel.register(c,selectors.EVENT_READ,cb)
+      continue
+     cb=key.data
+     if cb is self.nat_in:
+      if mask&selectors.EVENT_READ:
+       for raw in self.nat_in.read_frames():self._on_native_frame(raw)
+       if self.nat_in.more_read:more_work=True
+       if self.nat_in.closed:self._drain_on_native_disconnect();break
+      if self.same_nat_fd and (mask&selectors.EVENT_WRITE):
+       self.nat_out.flush()
+       if self.nat_out.closed:self._drain_on_native_disconnect();break
+       self._update_nat_interest()
+      continue
+     if cb is self.nat_out:
+      if mask&selectors.EVENT_WRITE:
+       self.nat_out.flush()
+       if self.nat_out.closed:self._drain_on_native_disconnect();break
+       self._update_nat_interest()
+      continue
+     if mask&selectors.EVENT_READ:
+      for raw in cb.read_frames():self._on_client_frame(cb,raw)
+      if cb.more_read:more_work=True
+     if not cb.closed and (mask&selectors.EVENT_WRITE):
+      cb.flush()
+     if cb.closed:self._close_client(cb)
+     else:self._update_client_interest(cb)
+    self._sweep(time.monotonic())
+  finally:
+   self._drain_on_native_disconnect()
+   for cb in list(self.clients.values()):self._close_client(cb)
+   try:self.sel.close()
+   except Exception:pass
+   try:self.srv.close()
+   except OSError:pass
+   self._cleanup_socket()
+   if exit_on_native_close:os._exit(0)
+
 def native():
  run=BASE/'run';run.mkdir(mode=0o700,exist_ok=True)
  if Path(SOCKET).exists():
   alive=False
   for _ in range(15):
-   if not Path(SOCKET).exists():
-    alive=False
-    break
+   if not Path(SOCKET).exists():alive=False;break
    probe=socket.socket(socket.AF_UNIX)
-   try:
-    probe.settimeout(0.2)
-    probe.connect(SOCKET)
-    alive=True
-   except OSError:
-    alive=False
-    break
-   finally:
-    probe.close()
+   try:probe.settimeout(0.2);probe.connect(SOCKET);alive=True
+   except OSError:alive=False;break
+   finally:probe.close()
    time.sleep(0.1)
   if alive:return
   try:
    if Path(SOCKET).exists():Path(SOCKET).unlink()
-  except OSError:
-   pass
- server=socket.socket(socket.AF_UNIX)
- server.bind(SOCKET)
- os.chmod(SOCKET,0o600)
- server.listen()
- bound_ino=os.stat(SOCKET).st_ino
- def cleanup_socket():
-  try:
-   if Path(SOCKET).exists() and os.stat(SOCKET).st_ino==bound_ino:
-    Path(SOCKET).unlink()
-  except OSError:
-   pass
- pending={};chunk_buffers={};lock=threading.Lock()
- def deliver(message):
-  mid=message.get('id')
-  item=pending.get(mid)
-  if item:
-   item[1].append(message)
-   item[0].set()
- def receive():
-  try:
-   while True:
-    head=read_exact(sys.stdin.buffer,4)
-    if not head:break
-    size=struct.unpack('<I',head)[0]
-    if size>32*1024*1024:break
-    raw=read_exact(sys.stdin.buffer,size)
-    if raw is None:break
-    message=json.loads(raw)
-    if '__chunk' in message:
-     mid=message.get('id')
-     idx=message.get('__chunk')
-     total=message.get('__total')
-     if not isinstance(idx,int) or not isinstance(total,int) or total<=0 or idx<0 or idx>=total:
-      continue
-     buf=chunk_buffers.setdefault(mid,[None]*total)
-     if len(buf)!=total:
-      buf=[None]*total
-      chunk_buffers[mid]=buf
-     buf[idx]=message.get('data','')
-     if all(part is not None for part in buf):
-      chunk_buffers.pop(mid,None)
-      try:
-       full=json.loads(''.join(buf))
-      except Exception as e:
-       full={'id':mid,'error':f'Invalid chunked response: {e}'}
-      deliver(full)
-    else:
-     deliver(message)
-  finally:
-   cleanup_socket()
-   os._exit(0)
- threading.Thread(target=receive,daemon=True).start()
- def client(conn):
-  key=None
-  presence_cid=None
-  try:
-   f=conn.makefile('rb')
-   raw=f.readline(8*1024*1024)
-   if not raw:return
-   m=json.loads(raw)
-   if m.get('_presence') is True:
-    presence_cid=str(m.get('clientId') or '')
-    try:conn.sendall(b'{"ok":true}\n')
-    except OSError:return
-    try:
-     while f.read(1024):pass
-    except OSError:pass
-    return
-   key=uuid.uuid4().hex
-   timeout_sec=float(m.pop('timeoutSec',45))
-   m['id']=key
-   event=threading.Event();answers=[];pending[key]=(event,answers)
-   encoded=json.dumps(m).encode()
-   with lock:
-    sys.stdout.buffer.write(struct.pack('<I',len(encoded))+encoded)
-    sys.stdout.buffer.flush()
-   if not event.wait(timeout_sec):raise TimeoutError('Chrome did not respond')
-   conn.sendall(json.dumps(answers[0]).encode()+b'\n')
-  except Exception as e:
-   if presence_cid is None:
-    try:conn.sendall(json.dumps({'error':str(e)}).encode()+b'\n')
-    except OSError:pass
-  finally:
-   if presence_cid:
-    try:
-     disc=json.dumps({'id':uuid.uuid4().hex,'name':'_client_disconnect','arguments':{},'clientId':presence_cid}).encode()
-     with lock:
-      sys.stdout.buffer.write(struct.pack('<I',len(disc))+disc)
-      sys.stdout.buffer.flush()
-    except OSError:pass
-   if key:
-    pending.pop(key,None)
-    chunk_buffers.pop(key,None)
-   conn.close()
- try:
-  while True:
-   conn,_=server.accept()
-   threading.Thread(target=client,args=(conn,),daemon=True).start()
- finally:
-  cleanup_socket()
+  except OSError:pass
+ broker=SelectorsIpcBroker(SOCKET,sys.stdin.buffer.fileno(),sys.stdout.buffer.fileno())
+ broker.serve(exit_on_native_close=True)
+
+_CONCISE_EXACT_DESCS={
+ 'Target Chrome tab ID (defaults to last controlled or active tab)':'Tab ID (def last/active)',
+ 'Tab selection hint when tabId is omitted ("last" or "active")':'Tab hint: last|active',
+ 'Whether text/name matching must be exact (default true; false matches substring)':'Exact match (def true)',
+ 'Accessible name (label, aria-label, placeholder, alt, or button text)':'Accessible name',
+ 'Set-of-Mark badge number from the last screenshot(annotate=true)':'SoM badge # (annotate)',
+ 'Target frame ID from frames_list (default 0 = main frame)':'Frame ID (def 0=main)',
+ 'Target frame ID (default 0)':'Frame ID (def 0)',
+ 'ARIA role or implicit HTML role (e.g. button, textbox, link)':'ARIA/HTML role',
+ 'Element reference ID from page_snapshot or find_elements':'Element ref ID',
+ 'Zero-based match index when multiple elements match':'0-based match index',
+ 'Attach a fresh page_snapshot ("diff", "interactive", or "tree") right after the action completes':'Post-action snapshot mode',
+ 'CSS selector (supports open Shadow DOM)':'CSS selector (Shadow DOM)',
+ 'Maximum wait time in milliseconds (0-30000)':'Max wait ms (0-30000)',
+ 'Include full element/action details even when global compactResponses is enabled':'Full details vs compact',
+ 'Visible text content to match':'Visible text',
+ 'Skip blocking cursor animation delay for faster execution':'Skip cursor delay',
+ 'Return concise response fields to save tokens':'Concise response',
+ 'Post-action outcome assertions to verify before returning':'Post-action assertions',
+ 'Expected substring in visible page text after action':'Expected page text substr',
+ 'Expected input/select value for the target element':'Expected input/select value',
+ 'Expected checked state for checkbox/radio target':'Expected checked state',
+ 'Expected substring in page URL after action':'Expected URL substr',
+ 'Viewport or last-screenshot [x, y] coordinate in pixels':'Viewport/shot [x,y] px',
+ 'Expected element visibility/DOM state':'Expected element state',
+ 'Expected exact page URL after action':'Expected exact URL',
+ 'Modifier keys as string ("ctrl+shift") or bitmask (Alt=1, Ctrl=2, Meta=4, Shift=8)':'Modifiers str|bitmask',
+ 'Navigation lifecycle state to wait for after triggering navigation':'Wait nav lifecycle state',
+ 'Proactively handle JS alert/confirm/prompt opened by this action':'Auto-handle JS dialog',
+ 'Include base64 image in MCP output when savePath is set (default false)':'Return base64 w/ savePath (def false)',
+ 'Capture region [x0, y0, x1, y1] in viewport or last-screenshot pixels':'Region [x0,y0,x1,y1] px',
+ 'Repeat this step until condition matches or maxIterations is reached':'Repeat until cond/max',
+ 'Maximum response body chars to return (500-100000, default 16000)':'Max body chars (def 16000)',
+ 'Prompt input text when onDialog="accept"':'Dialog prompt text',
+ 'Ignore step failure and continue batch (default false)':'Continue on fail (def false)',
+ 'Optional DOM/URL guard condition for running this step':'Step DOM/URL guard',
+ 'CSS selector whose presence/absence stops repetition':'Stop CSS selector',
+ 'Maximum repeat iterations (1-15, default 10)':'Max iters (1-15, def 10)',
+ 'Maximum issues per category (1-200, default 50)':'Max issues/cat (1-200, def 50)',
+ 'Target cookie URL (defaults to current tab URL)':'Cookie URL (def tab)',
+ 'Optional HTTP method filter (e.g. GET, POST)':'HTTP method filter',
+ 'Non-empty list of unique Chrome tab IDs':'Unique tab IDs',
+ 'Require matched selector to be visible':'Require visible',
+ 'Required substring in current tab URL':'Required URL substr',
+ 'Required visible page text substring':'Required page text substr',
+ 'Page text substring whose presence stops repetition':'Stop page text substr',
+ 'Tab URL substring whose presence stops repetition':'Stop URL substr',
+ 'Invert check: stop when selector does not exist':'Invert: stop if absent',
+ 'Invert check: run only when selector does not exist':'Invert: run if absent',
+ 'Retry delay in ms (50-2000, default 200)':'Retry delay ms (def 200)',
+ 'Retries for this step on failure (0-3, default 0)':'Retries (0-3, def 0)',
+ 'Run multiple sub-actions concurrently (no DOM ordering guarantees)':'Run sub-actions in parallel',
+ 'Absolute local file path to save output directly on disk':'Save path (abs local)',
+ 'JPEG quality (10-100, default 75 for normal, 60 for fast, 90 for hd)':'JPEG quality (10-100)',
+ 'Override active preset/config max dimension in pixels':'Max dim px override',
+ 'Required tab ID to close':'Tab ID to close',
+ 'Frame ID for element drag targets (default 0)':'Drag frame ID (def 0)',
+ 'Optional destination element CSS/ref/text/role/name target':'Drag target element',
+ 'CSS selector to scroll until visible (alternative to text)':'Scroll target selector',
+ 'Text substring (or exact text with exact=true) to scroll until visible':'Scroll target text',
+ 'Exact text match instead of substring (default false)':'Exact text (def false)',
+ 'Root CSS selector for subtree snapshot':'Subtree root selector',
+ 'Root element ref for subtree snapshot':'Subtree root ref',
+ 'Optional element CSS selector to scope baseline/current capture':'Scope capture selector',
+ 'Optional element ref to scope baseline/current capture':'Scope capture ref',
+ 'Text string to copy to clipboard':'Clipboard text',
+ 'Text string to insert into the focused input':'Text to type',
+ 'Optional CSS selector scoping quietMs MutationObserver':'Quiet observer selector',
+ 'Required substring in tab URL before resolving':'Wait URL substr',
+ 'Required substring in tab URL or pendingUrl':'Tab URL/pending substr',
+ 'Optional explicit origin/URL for cookie scoping':'Cookie scope origin/URL',
+ 'Target URL for open or navigate (defaults to active/specified tab URL)':'Target URL (def tab)',
+ 'Filter cookies matching URL':'Cookie URL filter',
+ 'Initial URL to open (defaults to about:blank)':'Open URL (def blank)',
+ 'Absolute or relative URL to fetch':'Fetch URL (abs/rel)',
+ 'Override destination URL':'Override dest URL',
+ 'Maximum depth of accessibility tree (1-15, default 8)':'Max tree depth (1-15, def 8)',
+ 'Maximum number of nodes in snapshot (50-5000, default 1500)':'Max nodes (50-5000, def 1500)',
+ 'Return compact JSON array instead of text tree (default false)':'JSON output (def false)',
+ 'Include non-interactive text nodes (default true)':'Include text (def true)',
+ 'Capture full scrollable page height (default false)':'Full page capture (def false)',
+ 'Draw labeled coordinate grid overlay for visual grounding (default false)':'Grid overlay (def false)',
+ 'Draw numbered Set-of-Mark badges on interactive elements (default false)':'SoM badges (def false)',
+ 'Image format override (default depends on preset/savePath)':'Image format override',
+ 'Return base64 image in MCP output (default true unless savePath is set)':'Return base64 image',
+ 'Scroll target into view before action (default true)':'Scroll into view (def true)',
+ 'Force action even if element is partially obscured (default false)':'Force if obscured (def false)',
+ 'Optional click count (1=single, 2=double, 3=triple; default 1)':'Click count (1-3, def 1)',
+ 'Mouse button to click (default left)':'Mouse button (def left)',
+ 'Clear existing value before filling (default true)':'Clear first (def true)',
+ 'Press Enter after filling (default false)':'Press Enter (def false)',
+ 'Verify field value after filling (default true)':'Verify value (def true)',
+}
+_CONCISE_TOOL_PROP_DESCS={
+ ('responsive_workspace','viewports'):('Custom list of viewports (1-8): device names (mobile-s, mobile, mobile-l, phablet, tablet, tablet-l, laptop, desktop, wide), integer widths, or {name, width, height, mobile, deviceScaleFactor} objects','1-8 viewports: presets, int widths, or {name,width,height,mobile,deviceScaleFactor}'),
+ ('responsive_workspace','fit'):('Auto-fit layout in grid mode: page (default, 2D multi-row packing filling the whole browser viewport), width (single row), or height','Grid fit: page (def, 2D), width, height'),
+ ('responsive_workspace','preset'):('Viewport bundle preset ("auto" inspects page CSS @media breakpoints to pick optimal viewports)','Preset ("auto" uses @media breakpoints)'),
+ ('responsive_workspace','autoFallback'):('Automatically fall back from grid to tiled windows if the site blocks framing (default true)','Fallback to windows if framing blocked (def true)'),
+ ('responsive_workspace','mode'):('Workspace display mode: side-by-side grid in one tab (default) or tiled Chrome windows','Mode: grid (def) or tiled windows'),
+ ('responsive_workspace','autoAudit'):('Automatically run parallel layout audit after open, navigate, or update (default true)','Auto layout audit on change (def true)'),
+ ('responsive_workspace','reuseTab'):('Reuse tabId instead of opening a dedicated workspace tab in grid mode (default false)','Reuse tabId in grid mode (def false)'),
+ ('responsive_workspace','pages'):('List of same-origin paths to switch and audit inside the workspace (1-12 paths)','1-12 same-origin paths to audit'),
+ ('responsive_workspace','viewport'):('Single viewport name or width in px to focus for screenshot in windows mode','Viewport name/width for windows shot'),
+ ('responsive_workspace','waitMs'):('Wait time in ms after frame load and font settlement (0-10000, default 500)','Settle wait ms (0-10000, def 500)'),
+ ('browser_config','indicatorIdleMs'):('Auto-hide control border and cursor after this many ms of client inactivity (0 disables, default 60000, max 600000)','Auto-hide idle ms (0=off, def 60000, max 600000)'),
+ ('browser_config','idleDebuggerLeaseMs'):('Keep CDP debugger attached cleanly for this many ms across standalone commands (0-30000)','CDP idle lease ms (0-30000)'),
+ ('fill','strict'):('Fail if masked/formatted input modifies value after input events (default false; still fails if value unchanged)','Fail if input reformats value (def false)'),
+ ('fill','actionTimeoutMs'):('Retry window in ms until element is actionable (0-10000, default 2000)','Actionable retry ms (0-10000, def 2000)'),
+ ('page_snapshot','viewportOnly'):('Only include elements within or near the visible viewport to cut tokens on long pages (default false)','Viewport-only elements (def false)'),
+ ('page_snapshot','compactLists'):('Fold long repeating lists/tables (>9 similar items) in tree output to save tokens (default true)','Fold >9 similar list items (def true)'),
+ ('page_snapshot','skipLandmarks'):('Skip specified tags or ARIA roles as 1-line stubs (e.g. ["nav", "footer", "aside"])','Stub tags/ARIA roles (e.g. ["nav"])'),
+ ('page_snapshot','diff'):('Return added/removed lines with parent context relative to previous snapshot','Diff vs prev snapshot w/ parent'),
+ ('batch','serverSide'):('Run inside Chrome service worker in a single IPC (default true; false uses step-by-step client loop)','Single-IPC in SW (def true; false=loop)'),
+ ('batch','keepDebugger'):('Keep CDP debugger lease alive across batch steps to avoid attach/detach overhead (default true)','Keep CDP lease across steps (def true)'),
+ ('batch','fuseDom'):('Fuse consecutive pure-DOM steps into one content-script call (default true)','Fuse consecutive DOM steps (def true)'),
+ ('wait_network','sinceMs'):('Look back up to this many ms in existing diagnostics buffer before waiting (0-30000, default 2000)','Buffer lookback ms (0-30000, def 2000)'),
+ ('fill_form','fields'):('Map of field label/name/placeholder/selector/ref -> value (string or boolean for checkbox/radio)','Field label/name/selector/ref -> str|bool'),
+ ('fill_form','submit'):('Click submit button afterwards (true for form submit button, or selector/text string)','Submit after fill (true|selector|text)'),
+ ('screenshot','dedupe'):('Skip returning image bytes if identical hash to previous screenshot on tab (default false)','Skip if same hash as prev (def false)'),
+ ('screenshot','tiles'):('Capture long page as multiple readable viewport tiles instead of downscaling','Capture as viewport tiles'),
+ ('get_styles','properties'):('Optional list of CSS property names to read (defaults to common layout/typography styles)','CSS property names (def layout/type)'),
+ ('click','actionTimeoutMs'):('Retry window in ms until target becomes visible and unobstructed (0-10000, default 2000)','Visible/unblocked retry ms (0-10000, def 2000)'),
+ ('click','checkOcclusion'):('Verify target is not covered by another element before clicking (default true)','Check not occluded (def true)'),
+ ('diagnostics_get','onlyErrors'):('Filter console to error/exception/assert AND network to failed or HTTP status >= 400','Only console errors & HTTP>=400/fail'),
+ ('diagnostics_get','summaryOnly'):('Return grouped error/status counts instead of raw event arrays to save tokens','Grouped error/status counts only'),
+ ('diagnostics_start','captureBodies'):('Capture and redact request postData and response text bodies (default false)','Capture redacted req/resp bodies (def false)'),
+ ('extract_structured','fields'):('Map of output field name -> CSS selector (or selector@attr, .@attr, . for row text)','Field -> selector|selector@attr|.@attr|.'),
+ ('route_mock','stage'):('Interception stage: request (default) or response (modify real server response)','Stage: request (def) or response'),
+ ('insert_text','targetText'):('Visible text of element to focus before typing (use instead of target text)','Text of element to focus first'),
+ ('scroll_to_text','delayMs'):('Pause in ms between scroll steps for lazy rendering (20-2000, default 120)','Delay ms/step (20-2000, def 120)'),
+ ('network_har_export','returnLog'):('Include full HAR log JSON in response when savePath is set (default false)','Return HAR JSON w/ savePath (def false)'),
+ ('print_to_pdf','returnBase64'):('Include base64 PDF data in response when savePath is set (default false)','Return base64 PDF w/ savePath (def false)'),
+ ('get_page_text','mainOnly'):('Extract primary main/article content instead of full body (default true)','Main/article only (def true)'),
+ ('get_page_text','grep'):('Filter lines matching substring or /regex/flags with surrounding context','Filter lines: substr|/regex/flags'),
+ ('page_markdown','mainOnly'):('Prioritize main/article element and skip nav/footer/aside (default true)','Main/article only, skip nav/footer (def true)'),
+ ('wait_for','state'):('Target state to wait for (default attached, or visible if visible=true)','Wait state (def attached; visible if visible=true)'),
+ ('find_elements','limit'):('Maximum results to return (1-1000, default 20 for query, 100 otherwise)','Max results (1-1000, def 20/100)'),
+}
+_CONCISE_TOOL_DESCS={
+ 'responsive_workspace':('Open and manage a live multi-viewport responsive testing workspace (full-page 2D multi-row grid via fit="page" in one tab, or tiled real Chrome windows via mode="windows") with auto CSS breakpoint detection (preset="auto") or custom viewports, parallel layout audit, synchronized scrolling, and overview screenshots','Multi-viewport workspace (grid fit="page" or tiled windows), auto @media presets, parallel audit, synced scroll, overview shots'),
+ 'audit_responsive':('Run layout audit across multiple viewport widths (default [375, 768, 1280, 1440]) in one call and restore overrides; for simultaneous multi-viewport visual grid or tiled windows with auto CSS breakpoint selection, use responsive_workspace','Audit layout across widths (def [375,768,1280,1440]) and restore; use responsive_workspace for live grid/windows'),
+ 'batch':('Execute multiple browser tool calls in one request (runs single-IPC inside Chrome by default with DOM fusion, conditional when/optional/repeatUntil/parallel, {{$stepN.path}} templates, and optional afterSnapshot)','Run tool batch (def single-IPC SW, DOM fusion, when/optional/repeatUntil/parallel, {{$stepN.path}}, afterSnapshot)'),
+ 'emulate':('Emulate mobile viewport/touch, prefers-color-scheme, User-Agent, locale, timezone, offline/throttled network, or geolocation via CDP; merges across calls; pass reset=true to clear','CDP emulate viewport/touch/scheme/UA/locale/tz/net/geo (merges; reset=true clears)'),
+ 'screenshot':('Capture Chrome page, element, fullPage, tiles, or viewport region [x0,y0,x1,y1]; supports preset (fast/normal/hd), dedupe, grid overlay, Set-of-Mark annotate=true, and savePath','Capture page/element/fullPage/tiles/region; preset, dedupe, grid, annotate=true, savePath'),
+ 'fill_form':('Smart multi-field form filler: matches inputs/selects/checkboxes/radios/contenteditable by label, placeholder, name, id, or ref in one call and optionally clicks submit','Fill multi-field form (label/placeholder/name/id/ref) and optional submit'),
+ 'visual_diff':('Capture a visual baseline screenshot and compare pixels against a subsequent screenshot or local image file, returning diffPercent, changedRegions, and diffImage','Compare baseline screenshot vs current/file: diffPercent, changedRegions, diffImage'),
+ 'click':('Click an element target (selector/ref/mark/role/name/text) or viewport/screenshot coordinate [x,y]; checks occlusion, supports afterSnapshot, compact, onDialog','Click target or [x,y]; occlusion check, afterSnapshot, compact, onDialog'),
+ 'browser_config':('Read or update Max Browser runtime performance and token settings (speedMode, compactResponses, defaultScreenshotPreset, idleDebuggerLeaseMs, indicatorIdleMs)','Get/set runtime config (speedMode, compactResponses, screenshotPreset, lease/idle ms)'),
+ 'diagnostics_get':('Read recent network/console/WebSocket/SSE events (auto-starts monitoring); supports summaryOnly, onlyErrors, pattern regex, urlPattern glob, captureBodies','Read net/console/WS/SSE events (auto-start); summaryOnly, onlyErrors, pattern, urlPattern'),
+ 'press_key':('Send trusted key or key sequence/combo (e.g. "Enter", "ctrl+a", "Shift+A", "Backspace Backspace"); supports repeat and string or bitmask modifiers','Send key/combo/sequence (repeat, str|bitmask modifiers)'),
+ 'extract_structured':('Extract HTML tables/ARIA grids into JSON rows automatically, or extract cards/lists using a rowSelector + fields mapping (supports selector@attr)','Extract tables/ARIA grids or cards via rowSelector+fields (selector@attr)'),
+ 'accessibility_audit':('Audit WCAG contrast ratios, missing img alt, unlabeled controls, missing <html lang>, duplicate IDs, positive tabindex, and heading hierarchy','Audit WCAG contrast, alt, labels, lang, dup IDs, tabindex, headings'),
+ 'page_fetch':('Execute an HTTP fetch() inside the controlled tab MAIN world using its cookies/Origin/CSRF session; enforces safety policy & redacts secrets','Run fetch() in tab MAIN world (uses cookies/CSRF, safety + secret redaction)'),
+ 'route_mock':('Intercept matching HTTP requests on a tab via CDP Fetch: return mock response, fail with network error, or patch real server JSON response','CDP Fetch intercept: mock response, fail network, or patch JSON'),
+ 'scroll_to_text':('Auto-scroll page or scrollable container step-by-step (supporting virtual lists / infinite scroll) until target text or selector appears','Auto-scroll page/container (virtual/infinite lists) until text/selector'),
+ 'session_state':('Export or import tab origin auth state (cookies + localStorage + sessionStorage) to an in-memory slot or encrypted-free local JSON file','Export/import origin auth state (cookies+storage) to slot or local JSON'),
+ 'diagnostics_start':('Start bounded network/console/WebSocket/SSE monitoring for one tab; optional captureBodies=true records redacted XHR/Fetch payloads','Start net/console/WS/SSE monitor (captureBodies=true redacts payloads)'),
+ 'find_elements':('Find elements by natural language query (ranked with container context) and/or CSS/text/role/name/ref; open Shadow DOM supported','Find elements by query/CSS/text/role/name/ref (open Shadow DOM)'),
+ 'wait_until_js':('Wait until a JavaScript expression returns truthy in page MAIN world and/or DOM mutations in a container stay quiet for quietMs','Wait for MAIN-world JS truthy and/or DOM quietMs'),
+ 'page_snapshot':('Compact accessibility tree (short refs, compactLists=true, viewportOnly, skipLandmarks, diff=true with parent context) or JSON','Compact a11y tree (refs, compactLists, viewportOnly, skipLandmarks, diff) or JSON'),
+ 'replay_request':('Replay a recorded HTTP request from diagnostics inside the page context with optional URL, method, headers, or body overrides','Replay diagnostics HTTP request in page w/ optional overrides'),
+ 'performance_metrics':('Collect page navigation timing, Web Vitals (FP/FCP/LCP/CLS), slowest resources, DOM node count, and CDP heap/task metrics','Collect nav timing, Web Vitals, slow resources, DOM count, CDP heap/tasks'),
+ 'insert_text':('Type text into focused page input using Chrome debugger; optional selector/ref/mark/role/name/targetText to focus first','Type text via CDP (optional target/targetText focus first)'),
+ 'audit_layout':('Audit visible layout for horizontal overflow, broken images, clipped text, overlapping controls and small touch targets','Audit overflow, broken imgs, clipped text, overlaps, small touch targets'),
+ 'upload_files':('Select existing absolute local paths in a file input; sensitive system/credential paths blocked; does not submit form','Set abs local file paths in file input (sensitive paths blocked, no submit)'),
+ 'page_markdown':('Convert visible page/article content cleanly into structured Markdown (headings, links, lists, tables, code blocks)','Convert visible page/article to Markdown'),
+ 'storage_get':('Read localStorage and/or sessionStorage for the current page origin (sensitive keys and JWTs redacted by default)','Read local/sessionStorage (secrets/JWTs redacted by def)'),
+ 'cookies_list':('List Chrome cookies for the tab URL or domain (values redacted by default unless redact=false)','List cookies for URL/domain (redacted unless redact=false)'),
+ 'extension_reload':('Reload the Max Browser Chrome extension itself (via chrome.runtime.reload()) and wait for reconnection','Reload Max Browser extension and wait reconnect'),
+ 'cookies_set':('Set a Chrome cookie (including HttpOnly/Secure/SameSite) for the active tab URL or specified URL/domain','Set Chrome cookie (HttpOnly/Secure/SameSite) for URL/domain'),
+ 'print_to_pdf':('Render the tab to PDF via CDP Page.printToPDF (optional savePath to write directly to disk)','Render tab to PDF via CDP (optional savePath)'),
+ 'wait_network':('Wait for a matching HTTP response or network completion/failure on the tab (auto-starts diagnostics)','Wait for HTTP response/completion/failure (auto-starts diagnostics)'),
+ 'highlight_element':('Visually highlight matched element(s) on the page with a colored box and label, or clear=true to remove','Highlight element(s) w/ box+label or clear=true'),
+ 'safety_config':('Inspect current Max Browser safety settings (paused state, readOnly mode, blocked/allowed domains)','Inspect safety config (paused, readOnly, allow/deny domains)'),
+ 'recorder_control':('Start, stop, inspect, or clear user action recording into a ready-to-run batch JSON','Record user actions into batch JSON (start/stop/inspect/clear)'),
+ 'network_har_export':('Export captured diagnostics network log into standard HAR 1.2 JSON (in response or written to savePath)','Export diagnostics net log as HAR 1.2 (inline or savePath)'),
+ 'bookmarks_and_history':('Search Chrome bookmarks and browser visit history by query (URL secrets redacted)','Search bookmarks and history (URL secrets redacted)'),
+ 'windows_list':('List open Chrome windows with IDs, bounds, state, and optional tab lists','List Chrome windows (IDs, bounds, state, optional tabs)'),
+ 'storage_set':('Set, remove, or clear localStorage/sessionStorage for the current page origin','Set/remove/clear local/sessionStorage for origin'),
+ 'wait_tab':('Wait for a browser tab matching urlIncludes or openerTabId to appear','Wait for tab matching urlIncludes/openerTabId'),
+ 'wait':('Pause execution for ms milliseconds (useful inside batch for animations/debounces)','Sleep ms (useful in batch)'),
+}
+def _slim_prop(tool,path,spec):
+ if not isinstance(spec,dict):return spec
+ out=dict(spec)
+ d=out.get('description')
+ if isinstance(d,str):
+  tp=_CONCISE_TOOL_PROP_DESCS.get((tool,path))
+  if tp and tp[0]==d:out['description']=tp[1]
+  elif d in _CONCISE_EXACT_DESCS:out['description']=_CONCISE_EXACT_DESCS[d]
+ if isinstance(out.get('properties'),dict):
+  out['properties']={pk:_slim_prop(tool,f'{path}.{pk}' if path else pk,pv) for pk,pv in out['properties'].items()}
+ if isinstance(out.get('items'),dict):
+  out['items']=_slim_prop(tool,f'{path}[]',out['items'])
+ for ck in ('anyOf','oneOf','allOf'):
+  if isinstance(out.get(ck),list):
+   out[ck]=[_slim_prop(tool,path,cv) for cv in out[ck]]
+ return out
+def _concise_tool(n,d,p,r):
+ sch=schema(p,r)
+ sch['properties']={k:_slim_prop(n,k,v) for k,v in sch['properties'].items()}
+ td=_CONCISE_TOOL_DESCS.get(n)
+ sd=td[1] if (td and td[0]==d) else d
+ return {'name':n,'description':sd,'inputSchema':sch}
 
 def P(typ,desc,**kw):return ({'description':desc,**kw} if typ in (None,'anyOf') else {'type':typ,'description':desc,**kw})
 def schema(props,required):
@@ -621,17 +991,23 @@ def _send_browser(name,args,meta=None,timeout_sec=None):
   return d['result']
 
 def _write_private_text(sp,raw_txt):
+ _check_safe_local_path(str(sp),'Saving')
  sp.parent.mkdir(parents=True,exist_ok=True)
- fd=os.open(str(sp),os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+ flags=os.O_WRONLY|os.O_CREAT|os.O_TRUNC|getattr(os,'O_NOFOLLOW',0)
+ fd=os.open(str(sp),flags,0o600)
  with os.fdopen(fd,'w',encoding='utf-8') as f:
   f.write(raw_txt)
  os.chmod(sp,0o600)
 
 def _save_b64_file(path_str,b64_data):
+ _check_safe_local_path(str(path_str),'Saving')
  p=Path(path_str)
  p.parent.mkdir(parents=True,exist_ok=True)
  raw=base64.b64decode(b64_data)
- p.write_bytes(raw)
+ flags=os.O_WRONLY|os.O_CREAT|os.O_TRUNC|getattr(os,'O_NOFOLLOW',0)
+ fd=os.open(str(p),flags,0o600)
+ with os.fdopen(fd,'wb') as f:
+  f.write(raw)
  return len(raw)
 
 def _run_single_tool(name,args,meta):
@@ -891,7 +1267,7 @@ def mcp(profile=None):
       proto=(req.get('params') or {}).get('protocolVersion') or '2024-11-05'
       send_json({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':proto,'capabilities':{'tools':{}},'serverInfo':{'name':'Max Browser','version':VERSION}}})
      elif method=='ping':send_json({'jsonrpc':'2.0','id':rid,'result':{}})
-     elif method=='tools/list':send_json({'jsonrpc':'2.0','id':rid,'result':{'tools':[{'name':n,'description':d,'inputSchema':schema(p,r)} for n,d,p,r in visible_tools]}})
+     elif method=='tools/list':send_json({'jsonrpc':'2.0','id':rid,'result':{'tools':[_concise_tool(n,d,p,r) for n,d,p,r in visible_tools]}})
      elif method=='tools/call':
       params=req['params'];name=params['name'];args=params.get('arguments',{})
       if name not in all_tool_names:raise ValueError('Unknown tool')
